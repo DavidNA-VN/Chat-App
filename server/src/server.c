@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <sodium.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -54,7 +55,7 @@ static void disconnect(struct pollfd *socket, struct client *client) {
  * Tách các frame hoàn chỉnh và xếp phản hồi JSON vào hàng đợi gửi.
  * Reader giữ phần còn dở cho lần recv() sau. Trả -1 khi cần đóng kết nối.
  */
-static int receive_frames(int fd, struct client *client) {
+static int receive_frames(sqlite3 *db, int fd, struct client *client) {
     uint8_t buffer[4096];
     ssize_t count = recv(fd, buffer, sizeof(buffer), 0);
     if (count == 0)
@@ -75,7 +76,8 @@ static int receive_frames(int fd, struct client *client) {
             return -1;
         if (result == FRAME_PENDING)
             break;
-        char *response = protocol_handle(payload, size);
+        char *response = protocol_handle(db, payload, size);
+        sodium_memzero(payload, size);
         free(payload);
         if (!response)
             return -1;
@@ -114,6 +116,10 @@ int main(int argc, char **argv) {
         return 1;
     }
     /* G?i t?i peer ?? ??ng s? tr? l?i, tr?nh SIGPIPE k?t th?c c? server. */
+    if (sodium_init() < 0) {
+        fprintf(stderr, "Cannot initialize libsodium\n");
+        return 1;
+    }
     signal(SIGPIPE, SIG_IGN);
     struct pollfd sockets[MAX_CLIENTS + 1];
     struct client clients[MAX_CLIENTS + 1] = {0};
@@ -179,7 +185,7 @@ int main(int argc, char **argv) {
             }
             /* ??c c? khi HUP ?? x? l? byte c?n trong buffer tr??c khi g?p EOF. */
             if ((events & (POLLIN | POLLHUP)) &&
-                receive_frames(sockets[i].fd, &clients[i]) < 0) {
+                receive_frames(db, sockets[i].fd, &clients[i]) < 0) {
                 disconnect(&sockets[i], &clients[i]);
                 continue;
             }
