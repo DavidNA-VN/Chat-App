@@ -1,10 +1,8 @@
-/**
- * @file server.c
- * @brief Server TCP nhi?u client d?ng poll() v? socket non-blocking.
- *
- * M?i client gi? b? ??c frame v? d? li?u ch? g?i ri?ng. Hi?n server ph?n h?i
- * nguy?n payload nh?n ???c ?? ki?m tra framing tr??c khi gh?p nghi?p v? chat.
+/** @file server.c
+ * Server TCP xử lý yêu cầu JSON bằng socket non-blocking và poll().
  */
+#include "database.h"
+#include "protocol.h"
 #include "frame.h"
 #include <arpa/inet.h>
 #include <errno.h>
@@ -53,16 +51,8 @@ static void disconnect(struct pollfd *socket, struct client *client) {
 }
 
 /**
- * @brief Nh?n m?t ?o?n TCP, t?ch c?c frame ho?n ch?nh v? x?p ph?n h?i echo.
- *
- * TCP c? th? chia m?t frame qua nhi?u l?n recv() ho?c g?p nhi?u frame.
- * Reader gi? ph?n nh?n d?. Buffer output thu?c client, ???c disconnect()
- * gi?i ph?ng; payload v? wire t?m ???c gi?i ph?ng ngay trong h?m n?y.
- *
- * @param[in] fd Socket client ? ch? ?? non-blocking.
- * @param[in,out] client Tr?ng th?i nh?n v? h?ng ??i g?i c?a k?t n?i.
- * @return 0 n?u x? l? ???c ho?c c?n ??i th?m; -1 n?u EOF, frame sai,
- * l?i b? nh?, l?i socket ho?c h?ng ??i v??t gi?i h?n. Caller ??ng phi?n.
+ * Tách các frame hoàn chỉnh và xếp phản hồi JSON vào hàng đợi gửi.
+ * Reader giữ phần còn dở cho lần recv() sau. Trả -1 khi cần đóng kết nối.
  */
 static int receive_frames(int fd, struct client *client) {
     uint8_t buffer[4096];
@@ -85,9 +75,12 @@ static int receive_frames(int fd, struct client *client) {
             return -1;
         if (result == FRAME_PENDING)
             break;
-        /* ?i?m gh?p x? l? nghi?p v?: hi?n ??ng l?i payload ?? echo. */
-        int encoded = frame_encode(payload, size, &wire, &wire_size);
+        char *response = protocol_handle(payload, size);
         free(payload);
+        if (!response)
+            return -1;
+        int encoded = frame_encode(response, strlen(response), &wire, &wire_size);
+        free(response);
         if (encoded < 0)
             return -1;
         size_t pending = client->length - client->sent;
@@ -112,17 +105,12 @@ static int receive_frames(int fd, struct client *client) {
     return 0;
 }
 
-/**
- * @brief Kh?i t?o server v? ph?c v? c?c k?t n?i b?ng m?t v?ng poll().
- * @param[in] argc Ph?i b?ng 2, g?m t?n ch??ng tr?nh v? c?ng.
- * @param[in] argv argv[1] ch?a c?ng TCP trong kho?ng 1..65535.
- * @return 1 khi tham s? ho?c kh?i t?o/poll l?i; 0 n?u v?ng ph?c v? k?t th?c.
- */
+/** Khởi động server với cổng TCP và đường dẫn SQLite tùy chọn. */
 int main(int argc, char **argv) {
     char *end = NULL;
-    long port = argc == 2 ? strtol(argv[1], &end, 10) : 0;
-    if (argc != 2 || *end || port < 1 || port > 65535) {
-        fprintf(stderr, "Usage: %s PORT\n", argv[0]);
+    long port = argc >= 2 ? strtol(argv[1], &end, 10) : 0;
+    if (argc < 2 || argc > 3 || *end || port < 1 || port > 65535) {
+        fprintf(stderr, "Usage: %s PORT [DATABASE]\n", argv[0]);
         return 1;
     }
     /* G?i t?i peer ?? ??ng s? tr? l?i, tr?nh SIGPIPE k?t th?c c? server. */
@@ -145,6 +133,11 @@ int main(int argc, char **argv) {
         perror("listen");
         if (listener >= 0)
             close(listener);
+        return 1;
+    }
+    sqlite3 *db = database_open(argc == 3 ? argv[2] : "database/chat.sqlite");
+    if (!db) {
+        close(listener);
         return 1;
     }
     sockets[0] = (struct pollfd){.fd = listener, .events = POLLIN};
@@ -207,5 +200,6 @@ int main(int argc, char **argv) {
     for (int i = 1; i <= MAX_CLIENTS; i++)
         if (sockets[i].fd >= 0) disconnect(&sockets[i], &clients[i]);
     close(listener);
+    sqlite3_close(db);
     return status;
 }
