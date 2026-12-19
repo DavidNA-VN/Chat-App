@@ -1,6 +1,8 @@
 #include "protocol.h"
 #include "auth.h"
+#include "logger.h"
 #include <jansson.h>
+#include <stdio.h>
 #include <string.h>
 
 /** Trả lại id hợp lệ để client ghép lỗi với yêu cầu tương ứng. */
@@ -20,8 +22,13 @@ static json_t *success_response(json_t *id, json_t *data) {
 static json_t *register_user(sqlite3 *db, json_t *id, json_t *data) {
     const char *username = json_string_value(json_object_get(data, "username"));
     const char *password = json_string_value(json_object_get(data, "password"));
-    sqlite3_int64 user_id;
-    switch (auth_register(db, username, password, &user_id)) {
+    sqlite3_int64 user_id = 0;
+    enum register_result result = auth_register(db, username, password, &user_id);
+    /* Lỗi ghi log không làm thay đổi kết quả đăng ký đã lưu. */
+    if (log_activity(db, user_id, "register", result == REGISTER_OK) < 0)
+        fprintf(stderr, "Cannot log register: %s\n", sqlite3_errmsg(db));
+
+    switch (result) {
     case REGISTER_OK:
         return success_response(id, json_pack("{s:I,s:s}", "user_id",
                                 (json_int_t)user_id, "username", username));
