@@ -90,6 +90,21 @@ static int queue_message(struct client *client, const char *message) {
     return 0;
 }
 
+/** Báo cho đúng tài khoản liên quan để client tải lại danh sách đã thay đổi. */
+static void notify_friend(struct server *server, sqlite3_int64 actor,
+                          const struct protocol_event *event) {
+    int slot = session_find(&server->sessions, event->recipient_id);
+    if (!slot)
+        return;
+
+    char message[160];
+    snprintf(message, sizeof(message),
+             "{\"type\":\"event\",\"action\":\"%s\",\"data\":{\"user_id\":%lld}}",
+             event->friend_action, (long long)actor);
+    if (queue_message(&server->clients[slot], message) < 0)
+        shutdown(server->sockets[slot].fd, SHUT_RDWR);
+}
+
 /** Chỉ thông báo thay đổi trạng thái cho bạn bè đang có phiên hoạt động. */
 static void notify_presence(struct server *server, sqlite3_int64 user_id, int online) {
     const char *sql = "SELECT user_high_id FROM friendships WHERE user_low_id = ?1 "
@@ -209,13 +224,15 @@ static int receive_frames(struct server *server, int slot) {
         if (result == FRAME_PENDING)
             break;
         sqlite3_int64 before = server->sessions.user_id[slot];
-        sqlite3_int64 group_message_id;
+        struct protocol_event event;
         char *response = protocol_handle(server->db, &server->sessions, slot,
-                                         payload, size, &group_message_id);
+                                         payload, size, &event);
         sodium_memzero(payload, size);
         free(payload);
-        if (group_message_id)
-            notify_group_message(server, group_message_id);
+        if (event.group_message_id)
+            notify_group_message(server, event.group_message_id);
+        if (event.friend_action)
+            notify_friend(server, before, &event);
         sqlite3_int64 after = server->sessions.user_id[slot];
         if (before != after)
             notify_presence(server, before ? before : after, after != 0);

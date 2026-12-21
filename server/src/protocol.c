@@ -1,6 +1,7 @@
 #include "protocol.h"
 #include "auth.h"
 #include "group.h"
+#include "friend.h"
 #include "logger.h"
 #include <jansson.h>
 #include <stdio.h>
@@ -194,9 +195,9 @@ static json_t *send_group_message(sqlite3 *db, sqlite3_int64 user_id, json_t *id
     return success_response(id, json_pack("{s:I}", "message_id", (json_int_t)*message_id));
 }
 
-/** Trả tối đa 100 bạn bè theo ID, kèm trạng thái từ phiên TCP hiện tại. */
-static json_t *list_friends(sqlite3 *db, const struct sessions *sessions, int slot,
-                            json_t *id, json_t *data) {
+/** Phân trang theo ID. Chỉ hiển thị trạng thái trực tuyến của bạn bè. */
+static json_t *list_contacts(sqlite3 *db, const struct sessions *sessions, int slot,
+                            json_t *id, json_t *data, int requests) {
     sqlite3_int64 user_id = sessions->user_id[slot];
     if (!user_id)
         return error_response(id, "NOT_AUTHENTICATED", "Bạn chưa đăng nhập.");
@@ -205,13 +206,17 @@ static json_t *list_friends(sqlite3 *db, const struct sessions *sessions, int sl
     if (json_object_get(data, "after_id") && !after_id)
         return error_response(id, "INVALID_REQUEST", "after_id phải là ID hợp lệ.");
 
-    const char *sql = "SELECT u.id, u.username FROM users u JOIN ("
-                      "SELECT user_high_id AS id FROM friendships WHERE user_low_id=?1 "
-                      "UNION ALL SELECT user_low_id FROM friendships WHERE user_high_id=?1"
-                      ") f ON f.id=u.id WHERE u.id>?2 ORDER BY u.id LIMIT 101";
+    const char *sql = requests
+        ? "SELECT u.id, u.username FROM friend_requests r JOIN users u "
+          "ON u.id=r.requester_id WHERE r.recipient_id=?1 AND u.id>?2 "
+          "ORDER BY u.id LIMIT 101"
+        : "SELECT u.id, u.username FROM users u JOIN ("
+          "SELECT user_high_id AS id FROM friendships WHERE user_low_id=?1 "
+          "UNION ALL SELECT user_low_id FROM friendships WHERE user_high_id=?1"
+          ") f ON f.id=u.id WHERE u.id>?2 ORDER BY u.id LIMIT 101";
     sqlite3_stmt *stmt = NULL;
-    json_t *friends = json_array();
-    int status = friends ? sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) : SQLITE_NOMEM;
+    json_t *items = json_array();
+    int status = items ? sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) : SQLITE_NOMEM;
     if (status == SQLITE_OK)
         status = sqlite3_bind_int64(stmt, 1, user_id);
     if (status == SQLITE_OK)
@@ -220,13 +225,15 @@ static json_t *list_friends(sqlite3 *db, const struct sessions *sessions, int sl
     sqlite3_int64 last_id = 0;
     if (status == SQLITE_OK) {
         while ((status = sqlite3_step(stmt)) == SQLITE_ROW) {
-            if (json_array_size(friends) == 100)
+            if (json_array_size(items) == 100)
                 break;
             last_id = sqlite3_column_int64(stmt, 0);
-            json_t *friend = json_pack("{s:I,s:s,s:b}", "user_id", (json_int_t)last_id,
-                "username", (const char *)sqlite3_column_text(stmt, 1),
-                "online", session_find(sessions, last_id) != 0);
-            if (!friend || json_array_append_new(friends, friend) < 0) {
+            const char *name = (const char *)sqlite3_column_text(stmt, 1);
+            json_t *friend = requests
+                ? json_pack("{s:I,s:s}", "requester_id", (json_int_t)last_id, "username", name)
+                : json_pack("{s:I,s:s,s:b}", "user_id", (json_int_t)last_id,
+                            "username", name, "online", session_find(sessions, last_id) != 0);
+            if (!friend || json_array_append_new(items, friend) < 0) {
                 status = SQLITE_NOMEM;
                 break;
             }
@@ -234,16 +241,17 @@ static json_t *list_friends(sqlite3 *db, const struct sessions *sessions, int sl
     }
     sqlite3_finalize(stmt);
     if (status != SQLITE_DONE && status != SQLITE_ROW) {
-        json_decref(friends);
-        return error_response(id, "INTERNAL_ERROR", "Không thể lấy danh sách bạn bè.");
+        json_decref(items);
+        return error_response(id, "INTERNAL_ERROR", "Không thể tải danh sách.");
     }
 
     json_t *next = status == SQLITE_ROW ? json_integer(last_id) : json_null();
     if (!next) {
-        json_decref(friends);
+        json_decref(items);
         return NULL;
     }
-    return success_response(id, json_pack("{s:o,s:o}", "friends", friends, "next_after_id", next));
+    return success_response(id, json_pack("{s:o,s:o}", requests ? "requests" : "friends",
+                                          items, "next_after_id", next));
 }
 
 /** Trả danh sách nhóm của phiên hiện tại, theo ID tăng dần. */
@@ -350,9 +358,80 @@ static json_t *group_history(sqlite3 *db, sqlite3_int64 user_id, json_t *id, jso
         "next_before_id", status == SQLITE_ROW ? json_integer(last_id) : json_null()));
 }
 
+/** Tra cứu tài khoản theo đúng username, chỉ trả dữ liệu công khai. */
+static json_t *find_user(sqlite3 *db, sqlite3_int64 actor, json_t *id, json_t *data) {
+    if (!actor)
+        return error_response(id, "NOT_AUTHENTICATED", "Bạn chưa đăng nhập.");
+    const char *name = json_string_value(json_object_get(data, "username"));
+    if (!name || !*name)
+        return error_response(id, "INVALID_REQUEST", "Cần nhập tên đăng nhập.");
+
+    sqlite3_int64 user_id;
+    enum friend_result result = friend_find(db, name, &user_id);
+    if (result == FRIEND_USER_NOT_FOUND)
+        return error_response(id, "USER_NOT_FOUND", "Không tìm thấy tài khoản.");
+    if (result != FRIEND_OK)
+        return error_response(id, "INTERNAL_ERROR", "Không thể tìm tài khoản.");
+    return success_response(id, json_pack("{s:I,s:s}", "user_id",
+                                          (json_int_t)user_id, "username", name));
+}
+
+/** Bên thao tác nhận response, bên còn lại nhận event nếu đang online. */
+static json_t *manage_friend(sqlite3 *db, sqlite3_int64 actor, const char *action,
+                             json_t *id, json_t *data, struct protocol_event *event) {
+    if (!actor)
+        return error_response(id, "NOT_AUTHENTICATED", "Bạn chưa đăng nhập.");
+
+    enum friend_action operation;
+    const char *notification;
+    sqlite3_int64 peer;
+    if (strcmp(action, "send_friend_request") == 0) {
+        peer = read_id(data, "recipient_id");
+        operation = FRIEND_SEND;
+        notification = "friend_request";
+    } else if (strcmp(action, "reply_friend_request") == 0) {
+        peer = read_id(data, "requester_id");
+        json_t *accept = json_object_get(data, "accept");
+        if (!json_is_boolean(accept))
+            return error_response(id, "INVALID_REQUEST", "accept phải là true hoặc false.");
+        operation = json_is_true(accept) ? FRIEND_ACCEPT : FRIEND_DECLINE;
+        notification = json_is_true(accept) ? "friend_accepted" : "friend_declined";
+    } else {
+        peer = read_id(data, "friend_id");
+        operation = FRIEND_REMOVE;
+        notification = "friend_removed";
+    }
+    if (!peer)
+        return error_response(id, "INVALID_REQUEST", "ID tài khoản không hợp lệ.");
+
+    enum friend_result result = friend_update(db, operation, actor, peer);
+    if (log_activity(db, actor, action, result == FRIEND_OK) < 0)
+        fprintf(stderr, "Cannot log %s: %s\n", action, sqlite3_errmsg(db));
+    switch (result) {
+    case FRIEND_OK:
+        event->recipient_id = peer;
+        event->friend_action = notification;
+        return success_response(id, json_pack("{s:I}", "user_id", (json_int_t)peer));
+    case FRIEND_SELF:
+        return error_response(id, "SELF_REQUEST", "Không thể thao tác với chính mình.");
+    case FRIEND_USER_NOT_FOUND:
+        return error_response(id, "USER_NOT_FOUND", "Không tìm thấy tài khoản.");
+    case FRIEND_ALREADY_ADDED:
+        return error_response(id, "ALREADY_FRIENDS", "Hai tài khoản đã là bạn bè.");
+    case FRIEND_PENDING:
+        return error_response(id, "REQUEST_PENDING", "Đã có lời mời đang chờ.");
+    case FRIEND_NO_REQUEST:
+        return error_response(id, "NO_FRIEND_REQUEST", "Không có lời mời phù hợp.");
+    case FRIEND_NOT_ADDED:
+        return error_response(id, "NOT_FRIENDS", "Hai tài khoản chưa là bạn bè.");
+    default:
+        return error_response(id, "INTERNAL_ERROR", "Không thể cập nhật quan hệ bạn bè.");
+    }
+}
+
 /** Kiểm tra các trường chung trước khi chuyển yêu cầu tới từng nghiệp vụ. */
 static json_t *dispatch(sqlite3 *db, struct sessions *sessions, int slot,
-                        json_t *request, sqlite3_int64 *group_message_id) {
+                        json_t *request, struct protocol_event *event) {
     json_t *id = json_object_get(request, "id");
     /* TypeScript dùng number nên id phải nằm trong miền số nguyên an toàn. */
     if (!json_is_integer(id) || json_integer_value(id) < 1 ||
@@ -378,8 +457,14 @@ static json_t *dispatch(sqlite3 *db, struct sessions *sessions, int slot,
     }
     if (strcmp(action, "register") == 0)
         return register_user(db, id, data);
-    if (strcmp(action, "list_friends") == 0)
-        return list_friends(db, sessions, slot, id, data);
+    if (strcmp(action, "find_user") == 0)
+        return find_user(db, sessions->user_id[slot], id, data);
+    if (strcmp(action, "list_friends") == 0 || strcmp(action, "list_friend_requests") == 0)
+        return list_contacts(db, sessions, slot, id, data,
+                             strcmp(action, "list_friend_requests") == 0);
+    if (strcmp(action, "send_friend_request") == 0 ||
+        strcmp(action, "reply_friend_request") == 0 || strcmp(action, "remove_friend") == 0)
+        return manage_friend(db, sessions->user_id[slot], action, id, data, event);
     if (strcmp(action, "list_groups") == 0)
         return list_groups(db, sessions->user_id[slot], id, data);
     if (strcmp(action, "group_history") == 0)
@@ -387,7 +472,7 @@ static json_t *dispatch(sqlite3 *db, struct sessions *sessions, int slot,
     if (strcmp(action, "create_group") == 0)
         return create_group(db, sessions->user_id[slot], id, data);
     if (strcmp(action, "send_group_message") == 0)
-        return send_group_message(db, sessions->user_id[slot], id, data, group_message_id);
+        return send_group_message(db, sessions->user_id[slot], id, data, &event->group_message_id);
     if (strcmp(action, "invite_member") == 0 || strcmp(action, "reply_group_invite") == 0 ||
         strcmp(action, "remove_member") == 0 || strcmp(action, "leave_group") == 0)
         return manage_group(db, sessions->user_id[slot], action, id, data);
@@ -398,11 +483,11 @@ static json_t *dispatch(sqlite3 *db, struct sessions *sessions, int slot,
 }
 
 char *protocol_handle(sqlite3 *db, struct sessions *sessions, int slot,
-                      const uint8_t *payload, size_t size, sqlite3_int64 *group_message_id) {
-    *group_message_id = 0;
+                      const uint8_t *payload, size_t size, struct protocol_event *event) {
+    *event = (struct protocol_event){0};
     json_t *request = json_loadb((const char *)payload, size,
                                  JSON_REJECT_DUPLICATES | JSON_DECODE_ANY, NULL);
-    json_t *response = request ? dispatch(db, sessions, slot, request, group_message_id)
+    json_t *response = request ? dispatch(db, sessions, slot, request, event)
                                : error_response(json_null(), "INVALID_JSON",
                                                 "JSON không hợp lệ.");
     json_decref(request);
