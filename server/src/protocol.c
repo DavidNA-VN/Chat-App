@@ -1,5 +1,6 @@
 #include "protocol.h"
 #include "auth.h"
+#include "group.h"
 #include "logger.h"
 #include <jansson.h>
 #include <stdio.h>
@@ -86,9 +87,272 @@ static json_t *logout_user(struct sessions *sessions, int slot, json_t *id) {
     return success_response(id, json_object());
 }
 
+/** Tạo nhóm cho tài khoản đã đăng nhập trên socket gửi yêu cầu. */
+static json_t *create_group(sqlite3 *db, sqlite3_int64 user_id, json_t *id,
+                            json_t *data) {
+    if (!user_id)
+        return error_response(id, "NOT_AUTHENTICATED", "Bạn chưa đăng nhập.");
+
+    const char *name = json_string_value(json_object_get(data, "name"));
+    sqlite3_int64 group_id;
+    switch (group_create(db, user_id, name, &group_id)) {
+    case GROUP_OK:
+        return success_response(id, json_pack("{s:I}", "group_id", (json_int_t)group_id));
+    case GROUP_INVALID_NAME:
+        return error_response(id, "INVALID_GROUP_NAME", "Tên nhóm cần từ 1 đến 80 ký tự.");
+    default:
+        return error_response(id, "INTERNAL_ERROR", "Không thể tạo nhóm lúc này.");
+    }
+}
+
+/** Đọc ID dương mà client TypeScript có thể biểu diễn chính xác. */
+static sqlite3_int64 read_id(json_t *data, const char *key) {
+    json_int_t id = json_integer_value(json_object_get(data, key));
+    return id > 0 && id <= 9007199254740991LL ? id : 0;
+}
+
+/** Chuyển mã nghiệp vụ nhóm thành phản hồi JSON. */
+static json_t *group_response(json_t *id, enum group_result result) {
+    switch (result) {
+    case GROUP_OK:
+        return success_response(id, json_object());
+    case GROUP_NOT_MEMBER:
+        return error_response(id, "NOT_MEMBER", "Người dùng chưa là thành viên nhóm.");
+    case GROUP_NOT_OWNER:
+        return error_response(id, "NOT_OWNER", "Chỉ chủ nhóm được xóa thành viên.");
+    case GROUP_ALREADY_MEMBER:
+        return error_response(id, "ALREADY_MEMBER", "Người dùng đã là thành viên.");
+    case GROUP_ALREADY_INVITED:
+        return error_response(id, "ALREADY_INVITED", "Lời mời đang chờ trả lời.");
+    case GROUP_NO_INVITE:
+        return error_response(id, "NO_INVITE", "Không tìm thấy lời mời.");
+    case GROUP_USER_NOT_FOUND:
+        return error_response(id, "USER_NOT_FOUND", "Không tìm thấy tài khoản.");
+    case GROUP_TRANSFER_REQUIRED:
+        return error_response(id, "TRANSFER_REQUIRED", "Chủ nhóm cần chuyển quyền trước khi rời.");
+    default:
+        return error_response(id, "INTERNAL_ERROR", "Không thể cập nhật nhóm lúc này.");
+    }
+}
+
+/** Kiểm tra dữ liệu trước khi gọi thao tác thành viên tương ứng. */
+static json_t *manage_group(sqlite3 *db, sqlite3_int64 user_id, const char *action,
+                            json_t *id, json_t *data) {
+    if (!user_id)
+        return error_response(id, "NOT_AUTHENTICATED", "Bạn chưa đăng nhập.");
+
+    sqlite3_int64 group_id = read_id(data, "group_id");
+    if (!group_id)
+        return error_response(id, "INVALID_REQUEST", "group_id phải là ID hợp lệ.");
+
+    if (strcmp(action, "invite_member") == 0) {
+        sqlite3_int64 invitee_id = read_id(data, "invitee_id");
+        if (!invitee_id)
+            return error_response(id, "INVALID_REQUEST", "invitee_id phải là ID hợp lệ.");
+        return group_response(id, group_invite(db, user_id, group_id, invitee_id));
+    }
+    if (strcmp(action, "reply_group_invite") == 0) {
+        json_t *accept = json_object_get(data, "accept");
+        if (!json_is_boolean(accept))
+            return error_response(id, "INVALID_REQUEST", "accept phải là true hoặc false.");
+        return group_response(id, group_reply_invite(db, user_id, group_id,
+                                                     json_is_true(accept)));
+    }
+    if (strcmp(action, "remove_member") == 0) {
+        sqlite3_int64 member_id = read_id(data, "member_id");
+        if (!member_id)
+            return error_response(id, "INVALID_REQUEST", "member_id phải là ID hợp lệ.");
+        return group_response(id, group_remove_member(db, user_id, group_id, member_id));
+    }
+
+    /* Thành viên thường có thể bỏ qua người kế nhiệm khi rời nhóm. */
+    sqlite3_int64 successor_id = read_id(data, "successor_id");
+    if (json_object_get(data, "successor_id") && !successor_id)
+        return error_response(id, "INVALID_REQUEST", "successor_id phải là ID hợp lệ.");
+    return group_response(id, group_leave(db, user_id, group_id, successor_id));
+}
+
+/**
+ * @brief Lưu tin của thành viên đã đăng nhập và trả ID cho client.
+ * @param[out] message_id ID tin đã lưu trong SQLite.
+ */
+static json_t *send_group_message(sqlite3 *db, sqlite3_int64 user_id, json_t *id,
+                                  json_t *data, sqlite3_int64 *message_id) {
+    if (!user_id)
+        return error_response(id, "NOT_AUTHENTICATED", "Bạn chưa đăng nhập.");
+
+    sqlite3_int64 group_id = read_id(data, "group_id");
+    if (!group_id)
+        return error_response(id, "INVALID_REQUEST", "group_id phải là ID hợp lệ.");
+
+    const char *body = json_string_value(json_object_get(data, "body"));
+    enum group_result result = group_send_message(db, user_id, group_id, body, message_id);
+    if (result == GROUP_INVALID_MESSAGE)
+        return error_response(id, "INVALID_MESSAGE", "Tin nhắn cần từ 1 đến 4096 byte.");
+    if (result != GROUP_OK)
+        return group_response(id, result);
+    return success_response(id, json_pack("{s:I}", "message_id", (json_int_t)*message_id));
+}
+
+/** Trả tối đa 100 bạn bè theo ID, kèm trạng thái từ phiên TCP hiện tại. */
+static json_t *list_friends(sqlite3 *db, const struct sessions *sessions, int slot,
+                            json_t *id, json_t *data) {
+    sqlite3_int64 user_id = sessions->user_id[slot];
+    if (!user_id)
+        return error_response(id, "NOT_AUTHENTICATED", "Bạn chưa đăng nhập.");
+
+    sqlite3_int64 after_id = read_id(data, "after_id");
+    if (json_object_get(data, "after_id") && !after_id)
+        return error_response(id, "INVALID_REQUEST", "after_id phải là ID hợp lệ.");
+
+    const char *sql = "SELECT u.id, u.username FROM users u JOIN ("
+                      "SELECT user_high_id AS id FROM friendships WHERE user_low_id=?1 "
+                      "UNION ALL SELECT user_low_id FROM friendships WHERE user_high_id=?1"
+                      ") f ON f.id=u.id WHERE u.id>?2 ORDER BY u.id LIMIT 101";
+    sqlite3_stmt *stmt = NULL;
+    json_t *friends = json_array();
+    int status = friends ? sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) : SQLITE_NOMEM;
+    if (status == SQLITE_OK)
+        status = sqlite3_bind_int64(stmt, 1, user_id);
+    if (status == SQLITE_OK)
+        status = sqlite3_bind_int64(stmt, 2, after_id);
+
+    sqlite3_int64 last_id = 0;
+    if (status == SQLITE_OK) {
+        while ((status = sqlite3_step(stmt)) == SQLITE_ROW) {
+            if (json_array_size(friends) == 100)
+                break;
+            last_id = sqlite3_column_int64(stmt, 0);
+            json_t *friend = json_pack("{s:I,s:s,s:b}", "user_id", (json_int_t)last_id,
+                "username", (const char *)sqlite3_column_text(stmt, 1),
+                "online", session_find(sessions, last_id) != 0);
+            if (!friend || json_array_append_new(friends, friend) < 0) {
+                status = SQLITE_NOMEM;
+                break;
+            }
+        }
+    }
+    sqlite3_finalize(stmt);
+    if (status != SQLITE_DONE && status != SQLITE_ROW) {
+        json_decref(friends);
+        return error_response(id, "INTERNAL_ERROR", "Không thể lấy danh sách bạn bè.");
+    }
+
+    json_t *next = status == SQLITE_ROW ? json_integer(last_id) : json_null();
+    if (!next) {
+        json_decref(friends);
+        return NULL;
+    }
+    return success_response(id, json_pack("{s:o,s:o}", "friends", friends, "next_after_id", next));
+}
+
+/** Trả danh sách nhóm của phiên hiện tại, theo ID tăng dần. */
+static json_t *list_groups(sqlite3 *db, sqlite3_int64 user_id, json_t *id, json_t *data) {
+    if (!user_id)
+        return error_response(id, "NOT_AUTHENTICATED", "Bạn chưa đăng nhập.");
+
+    sqlite3_int64 after_id = read_id(data, "after_id");
+    if (json_object_get(data, "after_id") && !after_id)
+        return error_response(id, "INVALID_REQUEST", "after_id phải là ID hợp lệ.");
+
+    const char *sql = "SELECT g.id, g.name, g.owner_id FROM group_members m "
+                      "JOIN chat_groups g ON g.id=m.group_id "
+                      "WHERE m.user_id=?1 AND g.id>?2 ORDER BY g.id LIMIT 101";
+    sqlite3_stmt *stmt = NULL;
+    json_t *groups = json_array();
+    int status = groups ? sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) : SQLITE_NOMEM;
+    if (status == SQLITE_OK)
+        status = sqlite3_bind_int64(stmt, 1, user_id);
+    if (status == SQLITE_OK)
+        status = sqlite3_bind_int64(stmt, 2, after_id);
+
+    sqlite3_int64 last_id = 0;
+    if (status == SQLITE_OK) {
+        while ((status = sqlite3_step(stmt)) == SQLITE_ROW) {
+            if (json_array_size(groups) == 100)
+                break;
+            last_id = sqlite3_column_int64(stmt, 0);
+            json_t *group = json_pack("{s:I,s:s,s:I}", "group_id", (json_int_t)last_id,
+                "name", (const char *)sqlite3_column_text(stmt, 1),
+                "owner_id", (json_int_t)sqlite3_column_int64(stmt, 2));
+            if (!group || json_array_append_new(groups, group) < 0) {
+                status = SQLITE_NOMEM;
+                break;
+            }
+        }
+    }
+    sqlite3_finalize(stmt);
+    if (status != SQLITE_DONE && status != SQLITE_ROW) {
+        json_decref(groups);
+        return error_response(id, "INTERNAL_ERROR", "Không thể lấy danh sách nhóm.");
+    }
+    return success_response(id, json_pack("{s:o,s:o}", "groups", groups,
+        "next_after_id", status == SQLITE_ROW ? json_integer(last_id) : json_null()));
+}
+
+/** Trả tối đa hai tin sau mốc tham gia, theo ID giảm dần. */
+static json_t *group_history(sqlite3 *db, sqlite3_int64 user_id, json_t *id, json_t *data) {
+    if (!user_id)
+        return error_response(id, "NOT_AUTHENTICATED", "Bạn chưa đăng nhập.");
+
+    sqlite3_int64 group_id = read_id(data, "group_id");
+    sqlite3_int64 before_id = read_id(data, "before_id");
+    if (!group_id || (json_object_get(data, "before_id") && !before_id))
+        return error_response(id, "INVALID_REQUEST", "group_id hoặc before_id không hợp lệ.");
+
+    const char *sql = "SELECT t.id,t.sender_id,t.body,t.created_at FROM group_members m "
+                      "LEFT JOIN messages t ON t.group_id=m.group_id AND t.id>m.history_after_id "
+                      "AND (?3=0 OR t.id<?3) WHERE m.group_id=?1 AND m.user_id=?2 "
+                      "ORDER BY t.id DESC LIMIT 3";
+    sqlite3_stmt *stmt = NULL;
+    json_t *messages = json_array();
+    int status = messages ? sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) : SQLITE_NOMEM;
+    if (status == SQLITE_OK)
+        status = sqlite3_bind_int64(stmt, 1, group_id);
+    if (status == SQLITE_OK)
+        status = sqlite3_bind_int64(stmt, 2, user_id);
+    if (status == SQLITE_OK)
+        status = sqlite3_bind_int64(stmt, 3, before_id);
+    if (status == SQLITE_OK)
+        status = sqlite3_step(stmt);
+    if (status == SQLITE_DONE) {
+        sqlite3_finalize(stmt);
+        json_decref(messages);
+        return group_response(id, GROUP_NOT_MEMBER);
+    }
+
+    sqlite3_int64 last_id = 0;
+    while (status == SQLITE_ROW) {
+        /* LEFT JOIN giữ một dòng NULL khi thành viên chưa có tin trong trang. */
+        if (sqlite3_column_type(stmt, 0) == SQLITE_NULL) {
+            status = SQLITE_DONE;
+            break;
+        }
+        if (json_array_size(messages) == 2)
+            break;
+        last_id = sqlite3_column_int64(stmt, 0);
+        json_t *message = json_pack("{s:I,s:I,s:s,s:I}", "message_id", (json_int_t)last_id,
+            "sender_id", (json_int_t)sqlite3_column_int64(stmt, 1),
+            "body", (const char *)sqlite3_column_text(stmt, 2),
+            "created_at", (json_int_t)sqlite3_column_int64(stmt, 3));
+        if (!message || json_array_append_new(messages, message) < 0) {
+            status = SQLITE_NOMEM;
+            break;
+        }
+        status = sqlite3_step(stmt);
+    }
+    sqlite3_finalize(stmt);
+    if (status != SQLITE_DONE && status != SQLITE_ROW) {
+        json_decref(messages);
+        return error_response(id, "INTERNAL_ERROR", "Không thể lấy lịch sử nhóm.");
+    }
+    return success_response(id, json_pack("{s:o,s:o}", "messages", messages,
+        "next_before_id", status == SQLITE_ROW ? json_integer(last_id) : json_null()));
+}
+
 /** Kiểm tra các trường chung trước khi chuyển yêu cầu tới từng nghiệp vụ. */
 static json_t *dispatch(sqlite3 *db, struct sessions *sessions, int slot,
-                        json_t *request) {
+                        json_t *request, sqlite3_int64 *group_message_id) {
     json_t *id = json_object_get(request, "id");
     /* TypeScript dùng number nên id phải nằm trong miền số nguyên an toàn. */
     if (!json_is_integer(id) || json_integer_value(id) < 1 ||
@@ -114,6 +378,19 @@ static json_t *dispatch(sqlite3 *db, struct sessions *sessions, int slot,
     }
     if (strcmp(action, "register") == 0)
         return register_user(db, id, data);
+    if (strcmp(action, "list_friends") == 0)
+        return list_friends(db, sessions, slot, id, data);
+    if (strcmp(action, "list_groups") == 0)
+        return list_groups(db, sessions->user_id[slot], id, data);
+    if (strcmp(action, "group_history") == 0)
+        return group_history(db, sessions->user_id[slot], id, data);
+    if (strcmp(action, "create_group") == 0)
+        return create_group(db, sessions->user_id[slot], id, data);
+    if (strcmp(action, "send_group_message") == 0)
+        return send_group_message(db, sessions->user_id[slot], id, data, group_message_id);
+    if (strcmp(action, "invite_member") == 0 || strcmp(action, "reply_group_invite") == 0 ||
+        strcmp(action, "remove_member") == 0 || strcmp(action, "leave_group") == 0)
+        return manage_group(db, sessions->user_id[slot], action, id, data);
     if (strcmp(action, "ping") == 0)
         return success_response(id, json_pack("{s:b}", "pong", 1));
 
@@ -121,10 +398,11 @@ static json_t *dispatch(sqlite3 *db, struct sessions *sessions, int slot,
 }
 
 char *protocol_handle(sqlite3 *db, struct sessions *sessions, int slot,
-                      const uint8_t *payload, size_t size) {
+                      const uint8_t *payload, size_t size, sqlite3_int64 *group_message_id) {
+    *group_message_id = 0;
     json_t *request = json_loadb((const char *)payload, size,
                                  JSON_REJECT_DUPLICATES | JSON_DECODE_ANY, NULL);
-    json_t *response = request ? dispatch(db, sessions, slot, request)
+    json_t *response = request ? dispatch(db, sessions, slot, request, group_message_id)
                                : error_response(json_null(), "INVALID_JSON",
                                                 "JSON không hợp lệ.");
     json_decref(request);

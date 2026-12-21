@@ -6,6 +6,7 @@
 #include <netinet/tcp.h>
 #include "protocol.h"
 #include "frame.h"
+#include <jansson.h>
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -115,6 +116,50 @@ static void notify_presence(struct server *server, sqlite3_int64 user_id, int on
 }
 
 /**
+ * @brief Xếp tin nhóm đã lưu vào hàng đợi socket của các người nhận online.
+ * @param[in,out] server Kết nối SQLite, phiên đăng nhập và các bộ đệm gửi.
+ * @param[in] message_id ID tin đã commit cùng danh sách người nhận.
+ */
+static void notify_group_message(struct server *server, sqlite3_int64 message_id) {
+    const char *sql = "SELECT p.user_id, m.group_id, m.sender_id, m.body, m.created_at "
+                      "FROM pending_message_deliveries p JOIN messages m ON m.id=p.message_id "
+                      "WHERE p.message_id=?";
+    sqlite3_stmt *stmt = NULL;
+    char *event = NULL;
+    int status = sqlite3_prepare_v2(server->db, sql, -1, &stmt, NULL);
+    if (status == SQLITE_OK)
+        status = sqlite3_bind_int64(stmt, 1, message_id);
+    if (status == SQLITE_OK) {
+        while ((status = sqlite3_step(stmt)) == SQLITE_ROW) {
+            int slot = session_find(&server->sessions, sqlite3_column_int64(stmt, 0));
+            if (!slot)
+                continue;
+            if (!event) {
+                json_t *message = json_pack("{s:s,s:s,s:{s:I,s:I,s:I,s:s,s:I}}",
+                    "type", "event", "action", "group_message", "data",
+                    "message_id", (json_int_t)message_id,
+                    "group_id", (json_int_t)sqlite3_column_int64(stmt, 1),
+                    "sender_id", (json_int_t)sqlite3_column_int64(stmt, 2),
+                    "body", (const char *)sqlite3_column_text(stmt, 3),
+                    "created_at", (json_int_t)sqlite3_column_int64(stmt, 4));
+                event = message ? json_dumps(message, JSON_COMPACT) : NULL;
+                json_decref(message);
+                if (!event) {
+                    fprintf(stderr, "Cannot encode group message event.\n");
+                    break;
+                }
+            }
+            if (queue_message(&server->clients[slot], event) < 0)
+                shutdown(server->sockets[slot].fd, SHUT_RDWR);
+        }
+    }
+    if (status != SQLITE_DONE && status != SQLITE_ROW)
+        fprintf(stderr, "Cannot notify group: %s\n", sqlite3_errmsg(server->db));
+    free(event);
+    sqlite3_finalize(stmt);
+}
+
+/**
  * Ghi log bằng ID hiện tại trước khi xóa phiên và thông báo cho bạn bè.
  * Đóng socket, giải phóng frame đang nhận dở và bộ đệm gửi để tái sử dụng slot.
  * @param[in,out] server Trạng thái kết nối và phiên do vòng lặp poll() quản lý.
@@ -164,10 +209,13 @@ static int receive_frames(struct server *server, int slot) {
         if (result == FRAME_PENDING)
             break;
         sqlite3_int64 before = server->sessions.user_id[slot];
+        sqlite3_int64 group_message_id;
         char *response = protocol_handle(server->db, &server->sessions, slot,
-                                         payload, size);
+                                         payload, size, &group_message_id);
         sodium_memzero(payload, size);
         free(payload);
+        if (group_message_id)
+            notify_group_message(server, group_message_id);
         sqlite3_int64 after = server->sessions.user_id[slot];
         if (before != after)
             notify_presence(server, before ? before : after, after != 0);
