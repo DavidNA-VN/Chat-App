@@ -56,3 +56,32 @@ enum register_result auth_register(sqlite3 *db, const char *username,
     *user_id = sqlite3_last_insert_rowid(db);
     return REGISTER_OK;
 }
+
+enum login_result auth_login(sqlite3 *db, const char *username,
+                             const char *password, sqlite3_int64 *user_id) {
+    if (!valid_username(username) || !password || !*password || strlen(password) > 128)
+        return LOGIN_INVALID;
+
+    const char *sql = "SELECT id, password_hash FROM users WHERE username = ?";
+    sqlite3_stmt *stmt = NULL;
+    int status = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
+    if (status == SQLITE_OK)
+        status = sqlite3_bind_text(stmt, 1, username, -1, SQLITE_STATIC);
+    if (status == SQLITE_OK)
+        status = sqlite3_step(stmt);
+
+    enum login_result result = LOGIN_ERROR;
+    if (status == SQLITE_DONE) {
+        result = LOGIN_INVALID;
+    } else if (status == SQLITE_ROW) {
+        const char *hash = (const char *)sqlite3_column_text(stmt, 1);
+        if (hash && crypto_pwhash_str_verify(hash, password, strlen(password)) == 0) {
+            *user_id = sqlite3_column_int64(stmt, 0);
+            result = LOGIN_OK;
+        } else if (hash) {
+            result = LOGIN_INVALID;
+        }
+    }
+    sqlite3_finalize(stmt);
+    return result;
+}

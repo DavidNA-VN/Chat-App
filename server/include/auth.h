@@ -18,4 +18,13 @@ enum register_result {
 enum register_result auth_register(sqlite3 *db, const char *username,
                                    const char *password, sqlite3_int64 *user_id);
 
+enum login_result { LOGIN_OK, LOGIN_INVALID, LOGIN_ERROR };
+
+/**
+ * Xác minh mật khẩu bằng chuỗi Argon2id đã lưu trong SQLite.
+ * @param[out] user_id Chỉ nhận ID khi thông tin đăng nhập hợp lệ.
+ */
+enum login_result auth_login(sqlite3 *db, const char *username,
+                             const char *password, sqlite3_int64 *user_id);
+
 #endif

@@ -2,6 +2,8 @@
  * Server TCP xử lý yêu cầu JSON bằng socket non-blocking và poll().
  */
 #include "database.h"
+#include "logger.h"
+#include <netinet/tcp.h>
 #include "protocol.h"
 #include "frame.h"
 #include <arpa/inet.h>
@@ -15,21 +17,27 @@
 #include <string.h>
 #include <unistd.h>
 
-#define MAX_CLIENTS 32 /* S? k?t n?i ??ng th?i, ch?a t?nh socket l?ng nghe. */
-#define OUTPUT_LIMIT (1024 * 1024) /* T?i ?a 1 MiB ch? g?i cho m?i client. */
+#define OUTPUT_LIMIT (1024 * 1024) /* Giới hạn 1 MiB chờ gửi cho mỗi client. */
 
-/* Slot i d?ng chung ch? s? v?i sockets[i]; slot 0 d?nh cho listener. */
 struct client {
     struct frame_reader reader;
     uint8_t *output;
     size_t length;
-    size_t sent; /* Ph?n ch?a g?i n?m trong output[sent..length). */
+    size_t sent; /* Dữ liệu chờ gửi nằm trong output[sent..length). */
+};
+
+/** Slot 0 dành cho listener. Các slot còn lại gắn một socket với một phiên. */
+struct server {
+    sqlite3 *db;
+    struct sessions sessions;
+    struct client clients[MAX_CLIENTS + 1];
+    struct pollfd sockets[MAX_CLIENTS + 1];
 };
 
 /**
- * @brief B?t O_NONBLOCK, gi? c?c c? tr?ng th?i hi?n c? c?a socket.
- * @param[in] fd Socket ?? m?.
- * @return 0 khi th?nh c?ng, -1 khi fcntl() l?i; errno gi? nguy?n l?i.
+ * Bật O_NONBLOCK và giữ các cờ trạng thái hiện có của socket.
+ * @param[in] fd Mô tả tệp của socket đã mở.
+ * @return 0 khi thành công, -1 nếu fcntl() thất bại.
  */
 static int nonblocking(int fd) {
     int flags = fcntl(fd, F_GETFL, 0);
@@ -39,11 +47,88 @@ static int nonblocking(int fd) {
 }
 
 /**
- * @brief ??ng socket v? thu h?i to?n b? d? li?u c?a m?t client.
- * @param[in,out] socket Slot ?ang d?ng, ???c ??nh d?u fd = -1 sau khi ??ng.
- * @param[in,out] client Gi?i ph?ng frame nh?n d? v? buffer g?i, ??t l?i v? 0.
+ * Đặt socket ở chế độ không chặn và bật TCP keepalive.
+ * Sau 60 giây không có dữ liệu, TCP gửi tối đa 3 gói thăm dò cách nhau
+ * 10 giây để phát hiện kết nối bị mất mà chưa nhận được FIN hoặc RST.
  */
-static void disconnect(struct pollfd *socket, struct client *client) {
+static int configure_client(int fd) {
+    int enabled = 1, idle = 60, interval = 10, probes = 3;
+    if (nonblocking(fd) < 0 ||
+        setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &enabled, sizeof(enabled)) < 0 ||
+        setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle)) < 0 ||
+        setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(interval)) < 0 ||
+        setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &probes, sizeof(probes)) < 0)
+        return -1;
+    return 0;
+}
+
+/** Đóng frame cho cả phản hồi và sự kiện, giữ lại phần chưa gửi của lượt trước. */
+static int queue_message(struct client *client, const char *message) {
+    uint8_t *wire;
+    size_t wire_size;
+    if (frame_encode(message, strlen(message), &wire, &wire_size) < 0)
+        return -1;
+    size_t pending = client->length - client->sent;
+    if (pending + wire_size > OUTPUT_LIMIT) {
+        free(wire);
+        return -1;
+    }
+    /* Dồn phần chưa gửi về đầu bộ đệm trước khi nối thêm frame mới. */
+    if (pending)
+        memmove(client->output, client->output + client->sent, pending);
+    uint8_t *output = realloc(client->output, pending + wire_size);
+    if (!output) {
+        free(wire);
+        return -1;
+    }
+    memcpy(output + pending, wire, wire_size);
+    free(wire);
+    client->output = output;
+    client->length = pending + wire_size;
+    client->sent = 0;
+    return 0;
+}
+
+/** Chỉ thông báo thay đổi trạng thái cho bạn bè đang có phiên hoạt động. */
+static void notify_presence(struct server *server, sqlite3_int64 user_id, int online) {
+    const char *sql = "SELECT user_high_id FROM friendships WHERE user_low_id = ?1 "
+                      "UNION ALL SELECT user_low_id FROM friendships WHERE user_high_id = ?1";
+    char event[160];
+    snprintf(event, sizeof(event),
+             "{\"type\":\"event\",\"action\":\"presence\",\"data\":{\"user_id\":%lld,\"online\":%s}}",
+             (long long)user_id, online ? "true" : "false");
+
+    sqlite3_stmt *stmt = NULL;
+    int status = sqlite3_prepare_v2(server->db, sql, -1, &stmt, NULL);
+    if (status == SQLITE_OK)
+        status = sqlite3_bind_int64(stmt, 1, user_id);
+    if (status == SQLITE_OK) {
+        while ((status = sqlite3_step(stmt)) == SQLITE_ROW) {
+            int slot = session_find(&server->sessions, sqlite3_column_int64(stmt, 0));
+            if (slot && queue_message(&server->clients[slot], event) < 0)
+                shutdown(server->sockets[slot].fd, SHUT_RDWR);
+        }
+    }
+    if (status != SQLITE_DONE)
+        fprintf(stderr, "Cannot notify friends: %s\n", sqlite3_errmsg(server->db));
+    sqlite3_finalize(stmt);
+}
+
+/**
+ * Ghi log bằng ID hiện tại trước khi xóa phiên và thông báo cho bạn bè.
+ * Đóng socket, giải phóng frame đang nhận dở và bộ đệm gửi để tái sử dụng slot.
+ * @param[in,out] server Trạng thái kết nối và phiên do vòng lặp poll() quản lý.
+ * @param[in] slot Chỉ số của kết nối cần đóng, từ 1 đến MAX_CLIENTS.
+ */
+static void disconnect(struct server *server, int slot) {
+    struct pollfd *socket = &server->sockets[slot];
+    struct client *client = &server->clients[slot];
+    sqlite3_int64 user_id = server->sessions.user_id[slot];
+    if (log_activity(server->db, user_id, "disconnect", 1) < 0)
+        fprintf(stderr, "Cannot log disconnect: %s\n", sqlite3_errmsg(server->db));
+    server->sessions.user_id[slot] = 0;
+    if (user_id)
+        notify_presence(server, user_id, 0);
     close(socket->fd);
     socket->fd = -1;
     frame_reader_clear(&client->reader);
@@ -55,7 +140,9 @@ static void disconnect(struct pollfd *socket, struct client *client) {
  * Tách các frame hoàn chỉnh và xếp phản hồi JSON vào hàng đợi gửi.
  * Reader giữ phần còn dở cho lần recv() sau. Trả -1 khi cần đóng kết nối.
  */
-static int receive_frames(sqlite3 *db, int fd, struct client *client) {
+static int receive_frames(struct server *server, int slot) {
+    struct client *client = &server->clients[slot];
+    int fd = server->sockets[slot].fd;
     uint8_t buffer[4096];
     ssize_t count = recv(fd, buffer, sizeof(buffer), 0);
     if (count == 0)
@@ -68,41 +155,28 @@ static int receive_frames(sqlite3 *db, int fd, struct client *client) {
     const uint8_t *input = buffer;
     size_t remaining = (size_t)count;
     while (remaining) {
-        uint8_t *payload, *wire;
-        size_t size, wire_size;
+        uint8_t *payload;
+        size_t size;
         enum frame_result result = frame_read(&client->reader, &input,
                                                &remaining, &payload, &size);
         if (result == FRAME_ERROR)
             return -1;
         if (result == FRAME_PENDING)
             break;
-        char *response = protocol_handle(db, payload, size);
+        sqlite3_int64 before = server->sessions.user_id[slot];
+        char *response = protocol_handle(server->db, &server->sessions, slot,
+                                         payload, size);
         sodium_memzero(payload, size);
         free(payload);
+        sqlite3_int64 after = server->sessions.user_id[slot];
+        if (before != after)
+            notify_presence(server, before ? before : after, after != 0);
         if (!response)
             return -1;
-        int encoded = frame_encode(response, strlen(response), &wire, &wire_size);
+        int queued = queue_message(client, response);
         free(response);
-        if (encoded < 0)
+        if (queued < 0)
             return -1;
-        size_t pending = client->length - client->sent;
-        if (pending + wire_size > OUTPUT_LIMIT) {
-            free(wire);
-            return -1;
-        }
-        /* D?n ph?n ch?a g?i v? ??u tr??c khi n?i frame m?i v?o h?ng ??i. */
-        if (pending)
-            memmove(client->output, client->output + client->sent, pending);
-        uint8_t *output = realloc(client->output, pending + wire_size);
-        if (!output) {
-            free(wire);
-            return -1;
-        }
-        memcpy(output + pending, wire, wire_size);
-        free(wire);
-        client->output = output;
-        client->length = pending + wire_size;
-        client->sent = 0;
     }
     return 0;
 }
@@ -115,17 +189,18 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Usage: %s PORT [DATABASE]\n", argv[0]);
         return 1;
     }
-    /* G?i t?i peer ?? ??ng s? tr? l?i, tr?nh SIGPIPE k?t th?c c? server. */
     if (sodium_init() < 0) {
         fprintf(stderr, "Cannot initialize libsodium\n");
         return 1;
     }
+    /* Để send() báo lỗi khi peer đã đóng thay vì kết thúc tiến trình. */
     signal(SIGPIPE, SIG_IGN);
-    struct pollfd sockets[MAX_CLIENTS + 1];
-    struct client clients[MAX_CLIENTS + 1] = {0};
+    struct server server = {0};
+    struct pollfd *sockets = server.sockets;
+    struct client *clients = server.clients;
     for (int i = 0; i <= MAX_CLIENTS; i++)
         sockets[i] = (struct pollfd){.fd = -1};
-    /* T?o socket, cho ph?p bind l?i c?ng r?i chuy?n sang non-blocking. */
+    /* Cho phép dùng lại địa chỉ khi khởi động lại server trên cùng cổng. */
     int listener = socket(AF_INET, SOCK_STREAM, 0);
     int reuse = 1;
     struct sockaddr_in address = {
@@ -141,16 +216,15 @@ int main(int argc, char **argv) {
             close(listener);
         return 1;
     }
-    sqlite3 *db = database_open(argc == 3 ? argv[2] : "database/chat.sqlite");
-    if (!db) {
+    server.db = database_open(argc == 3 ? argv[2] : "database/chat.sqlite");
+    if (!server.db) {
         close(listener);
         return 1;
     }
     sockets[0] = (struct pollfd){.fd = listener, .events = POLLIN};
     int status = 0;
-    /* poll() ng? ch? s? ki?n, m?i l??t x? l? c?c socket ?ang s?n s?ng. */
     for (;;) {
-        /* Ch? theo d?i POLLOUT khi c?n d? li?u, tr?nh v?ng l?p ch?y li?n t?c. */
+        /* Chỉ chờ POLLOUT khi hàng đợi còn dữ liệu để tránh lặp bận. */
         for (int i = 1; i <= MAX_CLIENTS; i++)
             sockets[i].events = POLLIN |
                 (clients[i].length > clients[i].sent ? POLLOUT : 0);
@@ -161,7 +235,7 @@ int main(int argc, char **argv) {
             status = 1;
             break;
         }
-        /* Nh?n m?t k?t n?i m?i l??t; poll ti?p theo b?o n?u c?n k?t n?i ch?. */
+        /* Mỗi lượt nhận một kết nối để các client đang hoạt động cũng được phục vụ. */
         if (sockets[0].revents & POLLIN) {
             int fd = accept(listener, NULL, NULL);
             if (fd >= 0) {
@@ -169,7 +243,7 @@ int main(int argc, char **argv) {
                 for (slot = 1; slot <= MAX_CLIENTS; slot++)
                     if (sockets[slot].fd < 0)
                         break;
-                if (slot > MAX_CLIENTS || nonblocking(fd) < 0)
+                if (slot > MAX_CLIENTS || configure_client(fd) < 0)
                     close(fd);
                 else
                     sockets[slot] = (struct pollfd){.fd = fd};
@@ -180,16 +254,16 @@ int main(int argc, char **argv) {
             if (sockets[i].fd < 0)
                 continue;
             if (events & (POLLERR | POLLNVAL)) {
-                disconnect(&sockets[i], &clients[i]);
+                disconnect(&server, i);
                 continue;
             }
-            /* ??c c? khi HUP ?? x? l? byte c?n trong buffer tr??c khi g?p EOF. */
+            /* Khi có POLLHUP, bộ đệm nhận vẫn có thể còn dữ liệu trước EOF. */
             if ((events & (POLLIN | POLLHUP)) &&
-                receive_frames(db, sockets[i].fd, &clients[i]) < 0) {
-                disconnect(&sockets[i], &clients[i]);
+                receive_frames(&server, i) < 0) {
+                disconnect(&server, i);
                 continue;
             }
-            /* send() c? th? g?i thi?u; l??t POLLOUT sau ti?p t?c t? sent. */
+            /* Nếu send() ghi thiếu, lượt sau tiếp tục từ vị trí sent. */
             if (events & POLLOUT) {
                 struct client *client = &clients[i];
                 ssize_t count = send(sockets[i].fd,
@@ -199,13 +273,13 @@ int main(int argc, char **argv) {
                     client->sent += (size_t)count;
                 else if (count == 0 || (errno != EINTR &&
                          errno != EAGAIN && errno != EWOULDBLOCK))
-                    disconnect(&sockets[i], client);
+                    disconnect(&server, i);
             }
         }
     }
     for (int i = 1; i <= MAX_CLIENTS; i++)
-        if (sockets[i].fd >= 0) disconnect(&sockets[i], &clients[i]);
+        if (sockets[i].fd >= 0) disconnect(&server, i);
     close(listener);
-    sqlite3_close(db);
+    sqlite3_close(server.db);
     return status;
 }
