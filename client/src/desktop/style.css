@@ -213,6 +213,9 @@ dialog::backdrop { background: #191919b0; }
 .groups, #friends, .incoming-invites, .contacts { scrollbar-width: none; }
 .invite-card { display: grid; gap: 10px; padding: 12px; border: 1px solid var(--line); border-radius: 10px; }
 .invite-info { display: flex; align-items: center; gap: 10px; overflow-wrap: anywhere; }
+#friend-results .invite-card { grid-template-columns: minmax(0, 1fr) auto; align-items: center; padding: 8px 10px; }
+#friend-results .invite-info > div { min-width: 0; }
+#friend-results .invite-card > button { padding-inline: 8px; }
 .invite-actions { display: flex; flex-wrap: wrap; justify-content: end; gap: 8px; }
 @media (max-width: 920px) {
   .workspace { grid-template-columns: 225px minmax(0, 1fr); grid-template-rows: minmax(0,1fr) auto; }

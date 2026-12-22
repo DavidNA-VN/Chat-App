@@ -53,14 +53,16 @@
       <div class="account"><span id="account-avatar" class="avatar"></span><strong id="account-name"></strong></div>
     </aside>
     <section id="group-conversation" class="conversation" aria-labelledby="chat-title">
-      <header class="chat-header"><div><h1 id="chat-title">Trò chuyện</h1><p id="chat-meta" hidden>Bạn là chủ nhóm</p></div>
-        <details id="group-menu" hidden><summary>Quản lý</summary>
-          <div class="menu-items">
-            <button id="invite">Mời thành viên</button>
-            <button id="remove">Xóa thành viên</button>
-            <button id="leave" class="danger">Rời nhóm</button>
-          </div>
-        </details>
+      <header class="chat-header"><h1 id="chat-title">Trò chuyện</h1>
+        <div class="chat-actions">
+          <details id="group-menu" hidden><summary>Quản lý</summary>
+            <div class="menu-items">
+              <button id="open-members" type="button">Thành viên</button>
+              <button id="invite">Mời thành viên</button>
+              <button id="leave" class="danger">Rời nhóm</button>
+            </div>
+          </details>
+        </div>
       </header>
       <div class="thread" id="thread">
         <button id="older" hidden>Tải tin cũ hơn</button>
@@ -118,6 +120,14 @@
       <div id="friends"></div>
     </aside>
   </main>
+  <dialog id="members-dialog" aria-labelledby="members-title">
+    <div class="inbox">
+      <div class="section-title"><h2 id="members-title">Thành viên</h2><button id="close-members" type="button">Đóng</button></div>
+      <p id="members-group" class="muted"></p>
+      <div id="group-members" class="incoming-invites" aria-label="Danh sách thành viên"></div>
+      <p id="members-feedback" role="status" hidden></p>
+    </div>
+  </dialog>
   <dialog id="profile-dialog" aria-labelledby="profile-title">
     <div class="inbox">
       <div class="section-title"><h2 id="profile-title">Hồ sơ</h2><button id="close-profile" type="button">Đóng</button></div>
@@ -157,13 +167,10 @@
     <div class="inbox">
       <div class="section-title"><h2 id="friend-dialog-title">Thêm bạn</h2><button id="close-friend">Đóng</button></div>
       <form id="find-friend-form">
-        <label for="friend-username">Tên đăng nhập</label>
-        <div class="friend-lookup"><input class="directory-search" id="friend-username" type="search" required maxlength="128" placeholder="Nhập chính xác tên đăng nhập"><button id="submit-friend-search" class="primary" type="submit">Tìm</button></div>
+        <label for="friend-display-name">Tên hiển thị</label>
+        <div class="friend-lookup"><input class="directory-search" id="friend-display-name" type="search" required maxlength="64" placeholder="Nhập tên hiển thị"><button id="submit-friend-search" class="primary" type="submit">Tìm</button></div>
       </form>
-      <div id="friend-result" class="invite-card" hidden>
-        <div id="friend-result-name" class="invite-info"></div>
-        <button id="send-friend-request">Gửi lời mời kết bạn</button>
-      </div>
+      <div id="friend-results" class="incoming-invites" aria-label="Kết quả tìm bạn"></div>
       <p id="friend-feedback" role="status" hidden></p>
     </div>
   </dialog>

@@ -1,4 +1,6 @@
 type Account = { user_id: number; username: string };
+type SearchAccount = Account & { display_name: string };
+type GroupMember = SearchAccount & { owner: boolean };
 type Friend = Account & { online: boolean };
 type FriendRequest = { requester_id: number; username: string };
 type Group = { group_id: number; name: string; owner_id: number };
@@ -82,10 +84,9 @@ const authForm = element<HTMLFormElement>("auth");
 const groupSearch = element<HTMLInputElement>("group-search");
 const friendSearch = element<HTMLInputElement>("friend-search");
 const friendDialog = element<HTMLDialogElement>("friend-dialog");
-const friendUsername = element<HTMLInputElement>("friend-username");
+const friendNameInput = element<HTMLInputElement>("friend-display-name");
 const friendFeedback = element("friend-feedback");
-const friendResult = element("friend-result");
-const sendFriend = element<HTMLButtonElement>("send-friend-request");
+const friendResults = element("friend-results");
 const bodyInput = element<HTMLTextAreaElement>("body");
 const privateBody = element<HTMLTextAreaElement>("private-body");
 const privateThread = element("private-thread");
@@ -96,7 +97,8 @@ let active: Group | undefined;
 let groups: Group[] = [];
 let friends: Friend[] = [];
 let onlineOnly = false;
-let foundFriend: Account | undefined;
+let inviteTargetGroup: Group | undefined;
+let accountSearchVersion = 0;
 const profileDialog = element<HTMLDialogElement>("profile-dialog");
 const friendRequestsDialog = element<HTMLDialogElement>("friend-requests-dialog");
 const removeFriendDialog = element<HTMLDialogElement>("remove-friend-dialog");
@@ -132,6 +134,7 @@ function endSession() {
   friendRequestsVersion++;
   removingFriend = undefined;
   profileDialog.close();
+  element<HTMLDialogElement>("members-dialog").close();
   element<HTMLFormElement>("password-form").reset();
   friendRequestsDialog.close();
   removeFriendDialog.close();
@@ -350,51 +353,73 @@ element("all-friends").onclick = () => setFriendFilter(false);
 element("online-friends").onclick = () => setFriendFilter(true);
 
 function clearFriendResult() {
-  foundFriend = undefined;
-  friendResult.hidden = true;
+  accountSearchVersion++;
+  friendResults.replaceChildren();
   feedback(friendFeedback);
 }
 
-element("find-friend").onclick = () => {
-  friendUsername.value = "";
+function showAccountSearch(group?: Group) {
+  inviteTargetGroup = group;
+  element("friend-dialog-title").textContent = group ? "Mời vào " + group.name : "Thêm bạn";
+  friendNameInput.value = "";
   clearFriendResult();
   friendDialog.showModal();
-  friendUsername.focus();
-};
+  friendNameInput.focus();
+}
+
+element("find-friend").onclick = () => showAccountSearch();
 element("close-friend").onclick = () => friendDialog.close();
-friendUsername.oninput = clearFriendResult;
+friendNameInput.oninput = clearFriendResult;
 
 element<HTMLFormElement>("find-friend-form").onsubmit = (event) => {
   event.preventDefault();
-  const username = friendUsername.value.trim();
+  const display_name = friendNameInput.value.trim();
   const session = account;
-  foundFriend = undefined;
-  friendResult.hidden = true;
-  if (!username) return feedback(friendFeedback, "Hãy nhập tên đăng nhập.");
+  clearFriendResult();
+  const version = accountSearchVersion;
+  if (!display_name) return feedback(friendFeedback, "Hãy nhập tên hiển thị.");
   void run(element("submit-friend-search"), friendFeedback, async () => {
-    const result = await request<Account>("find_user", { username });
-    if (account !== session || !friendDialog.open || friendUsername.value.trim() !== username) return;
-    foundFriend = result;
-    element("friend-result-name").replaceChildren(avatar(result.username), result.username);
-    friendResult.hidden = false;
-    sendFriend.hidden = true;
-    if (result.user_id === account?.user_id) feedback(friendFeedback, "Đây là tài khoản của bạn.");
-    else if (friends.some((friend) => friend.user_id === result.user_id))
-      feedback(friendFeedback, "Hai bạn đã kết bạn.");
-    else sendFriend.hidden = false;
+    const { users } = await request<{ users: SearchAccount[] }>("search_users", { display_name });
+    if (account !== session || !friendDialog.open || version !== accountSearchVersion) return;
+    renderAccountResults(users, inviteTargetGroup, version);
   });
 };
 
-sendFriend.onclick = () => {
-  const result = foundFriend;
-  if (!result) return;
-  void run(sendFriend, friendFeedback, async () => {
-    await request("send_friend_request", { recipient_id: result.user_id });
-    if (foundFriend !== result) return;
-    sendFriend.hidden = true;
-    feedback(friendFeedback, "Đã gửi lời mời cho " + result.username + ".");
-  });
-};
+function renderAccountResults(users: SearchAccount[], group: Group | undefined, version: number) {
+  if (!users.length) feedback(friendFeedback, "Không tìm thấy tài khoản.");
+  else if (users.length === 20) feedback(friendFeedback, "Đang hiện tối đa 20 kết quả. Nhập thêm tên để thu hẹp.");
+  for (const user of users) {
+    const card = document.createElement("div");
+    card.className = "invite-card";
+    const info = document.createElement("div");
+    info.className = "invite-info";
+    const names = document.createElement("div");
+    const displayName = document.createElement("strong");
+    displayName.textContent = user.display_name;
+    const username = document.createElement("small");
+    username.textContent = user.username;
+    names.append(displayName, username);
+    info.append(avatar(user.display_name), names);
+    card.append(info);
+
+    const own = user.user_id === account?.user_id;
+    const alreadyFriend = !group && friends.some((friend) => friend.user_id === user.user_id);
+    const action = document.createElement(own || alreadyFriend ? "small" : "button");
+    action.textContent = own ? "Tài khoản của bạn" : alreadyFriend ? "Đã kết bạn" : "Gửi lời mời";
+    if (action instanceof HTMLButtonElement) {
+      action.onclick = () => void run(action, friendFeedback, async () => {
+        if (group) await request("invite_member", { group_id: group.group_id, invitee_id: user.user_id });
+        else await request("send_friend_request", { recipient_id: user.user_id });
+        if (!friendDialog.open || version !== accountSearchVersion) return;
+        const sent = document.createElement("small");
+        sent.textContent = "Đã gửi lời mời";
+        action.replaceWith(sent);
+      });
+    }
+    card.append(action);
+    friendResults.append(card);
+  }
+}
 
 function peerName(id: number) {
   return friends.find((friend) => friend.user_id === id)?.username ?? "người dùng";
@@ -454,12 +479,12 @@ element<HTMLButtonElement>("stop-chat").onclick = (event) => {
   });
 };
 
-async function readList<T>(action: string, field: "friends" | "groups" | "invites" | "requests") {
+async function readList<T>(action: string, field: "friends" | "groups" | "invites" | "requests" | "members", data: object = {}) {
   const result: T[] = [];
   let after: number | null = null;
   do {
     const page: { next_after_id: number | null } & Partial<Record<typeof field, T[]>> =
-      await request(action, after ? { after_id: after } : {});
+      await request(action, after ? { ...data, after_id: after } : data);
     const items = page[field];
     if (!Array.isArray(items)) throw new Error("Server trả danh sách không hợp lệ.");
     result.push(...items);
@@ -467,6 +492,57 @@ async function readList<T>(action: string, field: "friends" | "groups" | "invite
   } while (after);
   return result;
 }
+
+const membersDialog = element<HTMLDialogElement>("members-dialog");
+element("close-members").onclick = () => membersDialog.close();
+element("open-members").onclick = (event) => {
+  const group = active;
+  const session = account;
+  if (!group || !session) return;
+  const list = element("group-members");
+  const status = element("members-feedback");
+  list.replaceChildren();
+  element("members-group").textContent = group.name;
+  element<HTMLDetailsElement>("group-menu").open = false;
+  membersDialog.showModal();
+  void run(event.currentTarget as HTMLButtonElement, status, async () => {
+    feedback(status, "Đang tải thành viên…");
+    const members = await readList<GroupMember>("list_group_members", "members", { group_id: group.group_id });
+    if (account !== session || !membersDialog.open) return;
+    members.sort((a, b) => Number(b.owner) - Number(a.owner)
+      || a.display_name.localeCompare(b.display_name, "vi"));
+    for (const member of members) {
+      const row = document.createElement("div");
+      row.className = "contact";
+      const names = document.createElement("div");
+      const name = document.createElement("strong");
+      name.textContent = member.display_name;
+      const username = document.createElement("small");
+      username.textContent = member.username;
+      names.append(name, username);
+      row.append(avatar(member.display_name), names);
+      if (member.owner) {
+        const role = document.createElement("small");
+        role.className = "contact-actions";
+        role.textContent = "Chủ nhóm";
+        row.append(role);
+      } else if (group.owner_id === session.user_id) {
+        const actions = document.createElement("div");
+        actions.className = "contact-actions";
+        const remove = document.createElement("button");
+        remove.type = "button";
+        remove.className = "danger";
+        remove.textContent = "Xóa";
+        remove.setAttribute("aria-label", "Xóa " + member.display_name + " (" + member.username + ")");
+        remove.onclick = () => showAction("remove_member", { group, member, row });
+        actions.append(remove);
+        row.append(actions);
+      }
+      list.append(row);
+    }
+    feedback(status);
+  });
+};
 
 const profileFeedback = element("profile-feedback");
 const profileName = element<HTMLInputElement>("profile-name");
@@ -639,10 +715,8 @@ async function refreshLists() {
 
 function updateHeader() {
   element("chat-title").textContent = active?.name ?? "Trò chuyện";
-  element("chat-meta").hidden = !active || active.owner_id !== account?.user_id;
   element("group-menu").hidden = !active;
   element("composer").hidden = !active;
-  element("remove").hidden = active?.owner_id !== account?.user_id;
 }
 
 function selectGroup(group: Group | undefined) {
@@ -894,28 +968,31 @@ chat.onClose(() => {
   feedback(notice, "Phiên làm việc đã kết thúc. Vui lòng đăng nhập lại.");
 });
 
-type GroupAction = "create_group" | "invite_member" | "remove_member" | "leave_group";
+type GroupAction = "create_group" | "remove_member" | "leave_group";
 const dialog = element<HTMLDialogElement>("action-dialog");
 const dialogValue = element<HTMLInputElement>("dialog-value");
 const dialogError = element("dialog-error");
 const confirmButton = element<HTMLButtonElement>("confirm");
 let selectedAction: GroupAction;
 let actionGroup: Group | undefined;
+let memberRemoval: { group: Group; member: GroupMember; row: HTMLElement } | undefined;
 const actions = {
   create_group: ["Tạo nhóm", "Tên nhóm", "Tên có thể dài tối đa 80 ký tự.", "Tạo nhóm"],
-  invite_member: ["Mời thành viên", "Tên đăng nhập", "Nhập đúng tên tài khoản bạn muốn mời.", "Gửi lời mời"],
-  remove_member: ["Xóa thành viên", "Tên đăng nhập của thành viên", "Thành viên sẽ mất quyền xem và nhận tin mới của nhóm.", "Xóa thành viên"],
+  remove_member: ["Xóa thành viên", "", "", "Xóa thành viên"],
   leave_group: ["Rời nhóm", "Tên đăng nhập của người kế nhiệm", "Chủ nhóm cần chọn một thành viên đang ở trong nhóm.", "Rời nhóm"],
 };
 
-function showAction(action: GroupAction) {
+function showAction(action: GroupAction, removal?: typeof memberRemoval) {
   selectedAction = action;
-  actionGroup = active;
+  memberRemoval = removal;
+  actionGroup = removal?.group ?? active;
   const [title, label, help, submit] = actions[action];
-  const needsInput = action !== "leave_group" || active?.owner_id === account?.user_id;
+  const needsInput = action === "create_group" || (action === "leave_group" && active?.owner_id === account?.user_id);
   element("dialog-title").textContent = title;
   element("field-label").textContent = label;
-  element("dialog-help").textContent = needsInput ? help : "Bạn có thể tham gia lại nếu được mời.";
+  element("dialog-help").textContent = removal
+    ? "Xóa " + removal.member.display_name + " (" + removal.member.username + ") khỏi nhóm?"
+    : needsInput ? help : "Bạn có thể tham gia lại nếu được mời.";
   element("dialog-label").hidden = !needsInput;
   dialogValue.required = needsInput;
   dialogValue.value = "";
@@ -930,6 +1007,16 @@ function showAction(action: GroupAction) {
 
 async function submitAction() {
   const action = selectedAction;
+  if (action === "remove_member" && memberRemoval) {
+    const { group, member, row } = memberRemoval;
+    const session = account;
+    await request("remove_member", { group_id: group.group_id, member_id: member.user_id });
+    if (account !== session) return;
+    row.remove();
+    dialog.close();
+    feedback(element("members-feedback"), "Đã xóa " + member.display_name + " khỏi nhóm.");
+    return;
+  }
   const group = actionGroup;
   const value = dialogValue.value.trim();
   const data: Record<string, string | number | boolean> = {};
@@ -937,16 +1024,15 @@ async function submitAction() {
   if (action === "create_group") data.name = value;
   else {
     data.group_id = group!.group_id;
-    if (action === "invite_member") data.invitee_username = value;
-    if (action !== "invite_member" && dialogValue.required) {
+    if (dialogValue.required) {
       const member = await request<Account>("find_user", { username: value });
-      data[action === "remove_member" ? "member_id" : "successor_id"] = member.user_id;
+      data.successor_id = member.user_id;
     }
   }
   const result = await request<{ group_id?: number }>(action, data);
   dialog.close();
   if (action === "leave_group" && group) savedMessages.delete(group.group_id);
-  feedback(notice, action === "invite_member" ? "Đã gửi lời mời cho " + data.invitee_username + "." : "Đã cập nhật nhóm.");
+  feedback(notice, "Đã cập nhật nhóm.");
   try {
     await refreshLists();
     const opened = result.group_id;
@@ -956,8 +1042,13 @@ async function submitAction() {
 
 for (const [id, action] of Object.entries({
   "new-group": "create_group",
-  invite: "invite_member", remove: "remove_member", leave: "leave_group",
+  leave: "leave_group",
 } as const)) element(id).onclick = () => showAction(action);
+element("invite").onclick = () => {
+  if (!active) return;
+  element<HTMLDetailsElement>("group-menu").open = false;
+  showAccountSearch(active);
+};
 const inbox = element<HTMLDialogElement>("invite-inbox");
 
 async function refreshInvites() {

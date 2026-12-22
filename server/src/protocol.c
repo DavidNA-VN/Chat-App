@@ -400,6 +400,60 @@ static json_t *list_groups(sqlite3 *db, sqlite3_int64 user_id, json_t *id, json_
         "next_after_id", status == SQLITE_ROW ? json_integer(last_id) : json_null()));
 }
 
+/** Danh sách thành viên chỉ dành cho người đang ở trong nhóm. */
+static json_t *list_group_members(sqlite3 *db, sqlite3_int64 actor, json_t *id, json_t *data) {
+    if (!actor)
+        return error_response(id, "NOT_AUTHENTICATED", "Bạn chưa đăng nhập.");
+    sqlite3_int64 group_id = read_id(data, "group_id");
+    sqlite3_int64 after_id = read_id(data, "after_id");
+    if (!group_id || (json_object_get(data, "after_id") && !after_id))
+        return error_response(id, "INVALID_REQUEST", "Nhóm hoặc mốc phân trang không hợp lệ.");
+
+    const char *sql = "SELECT u.id,u.username,COALESCE(u.display_name,u.username),g.owner_id "
+                      "FROM group_members a JOIN chat_groups g ON g.id=a.group_id "
+                      "LEFT JOIN group_members m ON m.group_id=g.id AND m.user_id>?3 "
+                      "LEFT JOIN users u ON u.id=m.user_id "
+                      "WHERE a.group_id=?1 AND a.user_id=?2 ORDER BY m.user_id LIMIT 51";
+    sqlite3_stmt *stmt = NULL;
+    json_t *members = json_array();
+    int status = members ? sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) : SQLITE_NOMEM;
+    if (status == SQLITE_OK) status = sqlite3_bind_int64(stmt, 1, group_id);
+    if (status == SQLITE_OK) status = sqlite3_bind_int64(stmt, 2, actor);
+    if (status == SQLITE_OK) status = sqlite3_bind_int64(stmt, 3, after_id);
+    if (status == SQLITE_OK) status = sqlite3_step(stmt);
+    if (status == SQLITE_DONE) {
+        sqlite3_finalize(stmt);
+        json_decref(members);
+        return group_response(id, GROUP_NOT_MEMBER);
+    }
+
+    sqlite3_int64 last_id = 0;
+    while (status == SQLITE_ROW && json_array_size(members) < 50) {
+        if (sqlite3_column_type(stmt, 0) == SQLITE_NULL) {
+            status = SQLITE_DONE;
+            break;
+        }
+        last_id = sqlite3_column_int64(stmt, 0);
+        json_t *member = json_pack("{s:I,s:s,s:s,s:b}",
+            "user_id", (json_int_t)last_id,
+            "username", (const char *)sqlite3_column_text(stmt, 1),
+            "display_name", (const char *)sqlite3_column_text(stmt, 2),
+            "owner", last_id == sqlite3_column_int64(stmt, 3));
+        if (!member || json_array_append_new(members, member) < 0) {
+            status = SQLITE_NOMEM;
+            break;
+        }
+        status = sqlite3_step(stmt);
+    }
+    sqlite3_finalize(stmt);
+    if (status != SQLITE_ROW && status != SQLITE_DONE) {
+        json_decref(members);
+        return error_response(id, "INTERNAL_ERROR", "Không thể tải danh sách thành viên.");
+    }
+    return success_response(id, json_pack("{s:o,s:o}", "members", members,
+        "next_after_id", status == SQLITE_ROW ? json_integer(last_id) : json_null()));
+}
+
 /** Chỉ dùng danh tính từ socket. Người gửi nhận ID và thời gian để hiển thị tin. */
 static json_t *send_private_message(sqlite3 *db, sqlite3_int64 user_id, json_t *id,
                                     json_t *data, sqlite3_int64 *message_id) {
@@ -557,6 +611,42 @@ static json_t *find_user(sqlite3 *db, sqlite3_int64 actor, json_t *id, json_t *d
                                           (json_int_t)user_id, "username", name));
 }
 
+/** Tìm theo tên hiển thị và trả cả các tài khoản trùng tên. */
+static json_t *search_users(sqlite3 *db, sqlite3_int64 actor, json_t *id, json_t *data) {
+    if (!actor)
+        return error_response(id, "NOT_AUTHENTICATED", "Bạn chưa đăng nhập.");
+    const char *name = json_string_value(json_object_get(data, "display_name"));
+    if (!name || !*name || strlen(name) > 256)
+        return error_response(id, "INVALID_REQUEST", "Tên tìm kiếm không hợp lệ.");
+
+    const char *sql = "SELECT id,username,COALESCE(display_name,username) AS name FROM users "
+                      "WHERE instr(lower(COALESCE(display_name,username)),lower(?1))>0 "
+                      "ORDER BY (name=?1) DESC,name COLLATE NOCASE,username LIMIT 20";
+    sqlite3_stmt *stmt = NULL;
+    json_t *users = json_array();
+    int status = users ? sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) : SQLITE_NOMEM;
+    if (status == SQLITE_OK)
+        status = sqlite3_bind_text(stmt, 1, name, -1, SQLITE_STATIC);
+    if (status == SQLITE_OK) {
+        while ((status = sqlite3_step(stmt)) == SQLITE_ROW) {
+            json_t *user = json_pack("{s:I,s:s,s:s}",
+                "user_id", (json_int_t)sqlite3_column_int64(stmt, 0),
+                "username", (const char *)sqlite3_column_text(stmt, 1),
+                "display_name", (const char *)sqlite3_column_text(stmt, 2));
+            if (!user || json_array_append_new(users, user) < 0) {
+                status = SQLITE_NOMEM;
+                break;
+            }
+        }
+    }
+    sqlite3_finalize(stmt);
+    if (status != SQLITE_DONE) {
+        json_decref(users);
+        return error_response(id, "INTERNAL_ERROR", "Không thể tìm tài khoản.");
+    }
+    return success_response(id, json_pack("{s:o}", "users", users));
+}
+
 /** Bên thao tác nhận response, bên còn lại nhận event nếu đang online. */
 static json_t *manage_friend(sqlite3 *db, sqlite3_int64 actor, const char *action,
                              json_t *id, json_t *data, struct protocol_event *event) {
@@ -709,6 +799,8 @@ static json_t *dispatch(sqlite3 *db, struct sessions *sessions, int slot,
         return manage_account(db, sessions->user_id[slot], action, id, data);
     if (strcmp(action, "find_user") == 0)
         return find_user(db, sessions->user_id[slot], id, data);
+    if (strcmp(action, "search_users") == 0)
+        return search_users(db, sessions->user_id[slot], id, data);
     if (strcmp(action, "list_friends") == 0 || strcmp(action, "list_friend_requests") == 0)
         return list_contacts(db, sessions, slot, id, data,
                              strcmp(action, "list_friend_requests") == 0);
@@ -726,6 +818,8 @@ static json_t *dispatch(sqlite3 *db, struct sessions *sessions, int slot,
     }
     if (strcmp(action, "list_groups") == 0)
         return list_groups(db, sessions->user_id[slot], id, data);
+    if (strcmp(action, "list_group_members") == 0)
+        return list_group_members(db, sessions->user_id[slot], id, data);
     if (strcmp(action, "list_group_invites") == 0)
         return list_group_invites(db, sessions->user_id[slot], id, data);
     if (strcmp(action, "ack_message") == 0)
