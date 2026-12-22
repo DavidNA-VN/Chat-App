@@ -57,8 +57,21 @@ function request<T>(action: string, data: object = {}) {
   return chat.request<T>(action, data);
 }
 
+const notice = element("notice");
+let noticeTimer: number | undefined;
+
+/** Thông báo chung tự ẩn sau 3 giây. Lỗi trong biểu mẫu vẫn hiện cạnh ô nhập. */
 function feedback(target: HTMLElement, text = "") {
   target.textContent = text;
+  if (target === notice) {
+    window.clearTimeout(noticeTimer);
+    notice.hidePopover();
+    if (text) {
+      notice.showPopover();
+      noticeTimer = window.setTimeout(() => notice.hidePopover(), 3000);
+    }
+    return;
+  }
   target.hidden = !text;
 }
 
@@ -80,7 +93,6 @@ async function run(button: HTMLButtonElement, errorBox: HTMLElement, work: () =>
   }
 }
 
-const notice = element("notice");
 const authForm = element<HTMLFormElement>("auth");
 const groupSearch = element<HTMLInputElement>("group-search");
 const friendSearch = element<HTMLInputElement>("friend-search");
@@ -127,6 +139,7 @@ const incomingInvites = new Map<number, GroupInvite>();
 let inviteVersion = 0;
 
 function endSession() {
+  feedback(notice);
   account = undefined;
   active = undefined;
   privatePeer = undefined;
@@ -613,7 +626,7 @@ element<HTMLFormElement>("profile-form").onsubmit = (event) => {
     const profile = await request<{ display_name: string }>("update_profile", { display_name });
     if (account !== session) return;
     showAccountName(profile.display_name);
-    feedback(profileFeedback, "Đã lưu tên hiển thị.");
+    feedback(notice, "Đã lưu tên hiển thị.");
   });
 };
 
@@ -626,7 +639,7 @@ passwordForm.onsubmit = (event) => {
   void run(element("save-password"), profileFeedback, async () => {
     await request("change_password", { current_password, new_password });
     passwordForm.reset();
-    feedback(profileFeedback, "Đã đổi mật khẩu.");
+    feedback(notice, "Đã đổi mật khẩu.");
   });
 };
 
@@ -1025,8 +1038,7 @@ function handleEvent(event: ServerEvent) {
     return;
   }
   if (event.action === "friend_request") void refreshFriendRequests();
-  if (event.action === "friend_declined")
-    feedback(notice, "Lời mời kết bạn của bạn đã bị từ chối.");
+  if (event.action === "friend_declined") feedback(notice, "Lời mời kết bạn của bạn đã bị từ chối.");
   if (event.action === "friend_removed") {
     const name = peerName(event.data.user_id);
     removeFriendLocally(event.data.user_id);
@@ -1119,7 +1131,7 @@ async function submitAction() {
     if (account !== session) return;
     row.remove();
     dialog.close();
-    feedback(element("members-feedback"), "Đã xóa " + member.display_name + " khỏi nhóm.");
+    feedback(notice, "Đã xóa " + member.display_name + " khỏi nhóm.");
     return;
   }
   const group = actionGroup;
