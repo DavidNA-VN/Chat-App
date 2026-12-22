@@ -174,6 +174,19 @@ static void notify_group_message(struct server *server, sqlite3_int64 message_id
     sqlite3_finalize(stmt);
 }
 
+/** Gửi sự kiện cuộc trò chuyện cho đúng socket đối phương. */
+static void notify_chat(struct server *server, int peer, sqlite3_int64 user_id,
+                        const char *action, const char *reason) {
+    if (!peer)
+        return;
+    char event[192];
+    snprintf(event, sizeof(event),
+        "{\"type\":\"event\",\"action\":\"%s\",\"data\":{\"peer_id\":%lld,\"reason\":\"%s\"}}",
+        action, (long long)user_id, reason);
+    if (queue_message(&server->clients[peer], event) < 0)
+        shutdown(server->sockets[peer].fd, SHUT_RDWR);
+}
+
 /**
  * Ghi log bằng ID hiện tại trước khi xóa phiên và thông báo cho bạn bè.
  * Đóng socket, giải phóng frame đang nhận dở và bộ đệm gửi để tái sử dụng slot.
@@ -184,6 +197,8 @@ static void disconnect(struct server *server, int slot) {
     struct pollfd *socket = &server->sockets[slot];
     struct client *client = &server->clients[slot];
     sqlite3_int64 user_id = server->sessions.user_id[slot];
+    int peer = session_end_chat(&server->sessions, slot);
+    notify_chat(server, peer, user_id, "chat_ended", "disconnect");
     if (log_activity(server->db, user_id, "disconnect", 1) < 0)
         fprintf(stderr, "Cannot log disconnect: %s\n", sqlite3_errmsg(server->db));
     server->sessions.user_id[slot] = 0;
@@ -224,6 +239,7 @@ static int receive_frames(struct server *server, int slot) {
         if (result == FRAME_PENDING)
             break;
         sqlite3_int64 before = server->sessions.user_id[slot];
+        int chat_before = server->sessions.chat_peer[slot];
         struct protocol_event event;
         char *response = protocol_handle(server->db, &server->sessions, slot,
                                          payload, size, &event);
@@ -233,7 +249,21 @@ static int receive_frames(struct server *server, int slot) {
             notify_group_message(server, event.group_message_id);
         if (event.friend_action)
             notify_friend(server, before, &event);
+        /* Báo riêng cho người nhận để tải lại danh sách lời mời. */
+        int invite_slot = session_find(&server->sessions, event.group_invitee_id);
+        if (invite_slot && queue_message(&server->clients[invite_slot],
+            "{\"type\":\"event\",\"action\":\"group_invite\",\"data\":{}}") < 0)
+            shutdown(server->sockets[invite_slot].fd, SHUT_RDWR);
         sqlite3_int64 after = server->sessions.user_id[slot];
+        int chat_after = server->sessions.chat_peer[slot];
+        if (before && !after) {
+            int peer = session_end_chat(&server->sessions, slot);
+            notify_chat(server, peer, before, "chat_ended", "logout");
+        } else if (chat_before && !chat_after) {
+            notify_chat(server, chat_before, before, "chat_ended", "stopped");
+        } else if (!chat_before && chat_after) {
+            notify_chat(server, chat_after, after, "chat_started", "started");
+        }
         if (before != after)
             notify_presence(server, before ? before : after, after != 0);
         if (!response)

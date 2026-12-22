@@ -2,10 +2,11 @@
   "compilerOptions": {
     "target": "ES2022",
     "module": "Node16",
+    "moduleDetection": "legacy",
     "strict": true,
     "types": ["node"],
     "rootDir": "src",
     "outDir": "dist"
   },
-  "include": ["src/main/**/*.ts"]
+  "include": ["src/**/*.ts"]
 }

@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'">
+  <title>Trạm</title>
+  <link rel="icon" href="tram-mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header id="app-topbar" class="topbar" hidden>
+    <div class="brand"><img class="brand-avatar" src="tram-mark.svg" alt="" width="38" height="38">Trạm</div>
+    <button id="logout" class="icon-button" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h5m6-5 4-4-4-4m-7 4h11"/></svg>Đăng xuất</button>
+  </header>
+  <p id="notice" role="status" class="notice" hidden></p>
+  <main id="entry" class="entry">
+    <div class="welcome">
+      <div id="login-photos" class="login-photos">
+        <img class="station-photo" src="station.jpg" alt="Sân ga Meidaimae trong ánh hoàng hôn" width="1200" height="800">
+      </div>
+      <h1>Hẹn nhau ở Trạm.</h1>
+      <p>Nhắn tin và trò chuyện cùng bạn bè.</p>
+    </div>
+    <form id="auth">
+      <div class="brand auth-brand"><img class="brand-avatar" src="tram-mark.svg" alt="" width="38" height="38">Trạm</div>
+      <div id="auth-fields" class="auth-fields">
+        <h2 id="auth-title">Đăng nhập</h2>
+        <label for="login-username">Tên đăng nhập</label>
+        <input id="login-username" name="username" autocomplete="username" required maxlength="32">
+        <label for="login-password">Mật khẩu</label>
+        <div class="password-field">
+          <input id="login-password" name="password" type="password" autocomplete="current-password" required>
+          <button type="button" id="toggle-password" aria-label="Hiện mật khẩu" aria-controls="login-password">
+            <span class="eye-icon" aria-hidden="true"></span>
+          </button>
+        </div>
+        <p id="auth-error" class="error" role="alert" hidden></p>
+        <button class="primary" type="submit" id="auth-submit">Đăng nhập</button>
+        <p class="auth-switch-row"><span id="auth-switch-copy">Chưa có tài khoản?</span> <button type="button" class="text-button" id="auth-switch">Đăng ký</button></p>
+      </div>
+    </form>
+  </main>
+  <main id="workspace" class="workspace" hidden>
+    <aside class="sidebar" aria-label="Nhóm chat">
+      <div class="section-title"><h2>Nhóm chat</h2><button id="new-group" class="icon-button"><span class="plus" aria-hidden="true">+</span><span class="button-label">Tạo nhóm</span></button></div>
+      <div class="search-field"><input class="directory-search" id="group-search" type="search" aria-label="Tìm trong nhóm của bạn" placeholder="Tìm theo tên nhóm"></div>
+      <div id="groups" class="groups"></div>
+      <div class="sidebar-actions">
+        <button id="open-inbox" class="icon-button"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m4 7 8 6 8-6"/></svg><span id="inbox-label">Lời mời đến</span></button><button id="refresh" aria-label="Làm mới" title="Làm mới"><span aria-hidden="true">⟳</span></button>
+      </div>
+      <div class="account"><span id="account-avatar" class="avatar"></span><strong id="account-name"></strong></div>
+    </aside>
+    <section id="group-conversation" class="conversation" aria-labelledby="chat-title">
+      <header class="chat-header"><div><h1 id="chat-title">Trò chuyện</h1><p id="chat-meta">Chọn một nhóm để bắt đầu</p></div>
+        <details id="group-menu" hidden><summary>Quản lý</summary>
+          <div class="menu-items">
+            <button id="invite">Mời thành viên</button>
+            <button id="remove">Xóa thành viên</button>
+            <button id="leave" class="danger">Rời nhóm</button>
+          </div>
+        </details>
+      </header>
+      <div class="thread" id="thread">
+        <button id="older" hidden>Tải tin cũ hơn</button>
+        <div id="messages" role="log" aria-label="Tin nhắn"></div>
+        <div id="empty" class="empty">
+          <svg class="station-drawing" viewBox="0 0 360 260" aria-hidden="true">
+            <circle cx="271" cy="62" r="39" fill="var(--station-sun)"/>
+            <g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path fill="var(--surface)" d="M25 115 76 65l193 15 49 42-4 6-202-7H26Z"/>
+              <path d="m29 116 47-45 41 44 199 8M76 65l41 50-5 6m-78-5 65-7m-54-3 42-3m15-35 45 48m-19-46 46 47m-20-45 46 46m-20-44 46 45m-21-43 47 44m-21-42 46 42m-20-40 43 40"/>
+              <path d="M86 121v99m10-99v99m169-94v94m10-93v93M68 121l18 23m29-23-19 24m150-19 19 22m28-21-18 21M82 220v-31h17v31m162 0v-31h17v31"/>
+              <rect x="145" y="137" width="70" height="28" rx="3" fill="var(--surface)"/>
+              <path d="M157 123v14m46-12v12m-80 66h100l4 6H118Zm-1-19h94l3 8h-94Zm4 8 4 11m81-11 3 11m-83 6-3 11m81-11 3 11m-68-11 2 11m56-11-2 11M16 221h323M24 230h308M29 239l298-3m-269 12 252-7m-240 0 31 12m9-11 31 11m18-12 31 10m18-11 29 10m17-11 28 8m13-9 25 7"/>
+              <path d="M50 196c2-16 5-26 13-35m-12 33c-3-13-10-15-17-14 3 6 9 8 15 8m4-4c5-9 10-12 17-11-3 7-9 9-15 9m-4-6c-3-8-7-12-13-11 2 6 6 8 11 9m12-11c0-6 3-10 8-11-1 6-4 9-8 11m-22 33h23l-4 24H43Z"/>
+            </g>
+            <text x="180" y="156" text-anchor="middle" fill="currentColor" font-size="15" font-weight="600">Trạm</text>
+          </svg>
+          <h2>Chưa chọn nhóm</h2><p>Chọn một nhóm ở bên trái hoặc tạo nhóm mới.</p>
+        </div>
+      </div>
+      <form id="composer" class="composer" hidden>
+        <div><textarea id="body" rows="1" aria-label="Tin nhắn nhóm" placeholder="Nhập tin nhắn…"></textarea><button class="primary" type="submit">Gửi</button></div>
+      </form>
+    </section>
+    <section id="private-conversation" class="conversation" aria-labelledby="private-title" hidden>
+      <header class="chat-header">
+        <div><h1 id="private-title"></h1><p>Trò chuyện riêng</p></div>
+        <button id="stop-chat">Dừng trò chuyện</button>
+      </header>
+      <div class="thread">
+        <div class="empty"><span class="mark big" aria-hidden="true"></span><h2>Đã mở cuộc trò chuyện</h2><p id="private-unavailable">Tính năng gửi tin nhắn riêng đang được cập nhật.</p></div>
+      </div>
+      <div class="composer">
+        <div><textarea id="private-body" rows="1" aria-label="Tin nhắn riêng" placeholder="Nhập tin nhắn…" disabled aria-describedby="private-unavailable"></textarea><button class="primary" type="button" disabled>Gửi</button></div>
+      </div>
+    </section>
+    <aside class="contacts" aria-label="Bạn bè">
+      <div class="section-title"><h2>Bạn bè</h2><button id="find-friend" class="icon-button"><span class="plus" aria-hidden="true">+</span><span class="button-label">Thêm bạn</span></button></div>
+      <div class="search-field"><input class="directory-search" id="friend-search" type="search" aria-label="Lọc danh sách bạn bè" placeholder="Tìm trong bạn bè"></div>
+      <div class="friend-filters" role="group" aria-label="Lọc theo trạng thái">
+        <button id="all-friends" aria-pressed="true">Tất cả</button>
+        <button id="online-friends" aria-pressed="false">Trực tuyến</button>
+      </div>
+      <div id="private-chat" class="private-chat" hidden>
+        <p id="private-peer" role="status"></p>
+        <button id="open-private-chat">Mở trò chuyện</button>
+      </div>
+      <div id="friends"></div>
+    </aside>
+  </main>
+  <dialog id="friend-dialog" aria-labelledby="friend-dialog-title">
+    <div class="inbox">
+      <div class="section-title"><h2 id="friend-dialog-title">Thêm bạn</h2><button id="close-friend">Đóng</button></div>
+      <form id="find-friend-form">
+        <label for="friend-username">Tên đăng nhập</label>
+        <div class="friend-lookup"><input class="directory-search" id="friend-username" type="search" required maxlength="128" placeholder="Nhập chính xác tên đăng nhập"><button id="submit-friend-search" class="primary" type="submit">Tìm</button></div>
+      </form>
+      <div id="friend-result" class="invite-card" hidden>
+        <div id="friend-result-name" class="invite-info"></div>
+        <button id="send-friend-request">Gửi lời mời kết bạn</button>
+      </div>
+      <p id="friend-feedback" role="status" hidden></p>
+    </div>
+  </dialog>
+  <dialog id="invite-inbox" aria-labelledby="inbox-title">
+    <div class="inbox">
+      <div class="section-title"><h2 id="inbox-title">Lời mời đến</h2><button id="close-inbox">Đóng</button></div>
+      <div id="incoming-invites" class="incoming-invites" aria-label="Danh sách lời mời"></div>
+      <div id="inbox-state" class="inbox-state">
+        <strong id="inbox-status">Chưa có lời mời</strong>
+      </div>
+      <p id="inbox-error" class="error" role="alert" hidden></p>
+    </div>
+  </dialog>
+  <dialog id="action-dialog">
+    <form id="action-form">
+      <h2 id="dialog-title"></h2>
+      <p id="dialog-help"></p>
+      <label id="dialog-label"><span id="field-label"></span><input id="dialog-value"></label>
+      <p id="dialog-error" class="error" role="alert" hidden></p>
+      <div class="dialog-buttons"><button type="button" id="cancel">Hủy</button><button class="primary" type="submit" id="confirm">Xác nhận</button></div>
+    </form>
+  </dialog>
+  <script src="../../dist/desktop/renderer.js"></script>
+</body>
+</html>

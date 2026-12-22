@@ -54,6 +54,14 @@ int session_find(const struct sessions *sessions, sqlite3_int64 user_id) {
     return 0;
 }
 
+int session_end_chat(struct sessions *sessions, int slot) {
+    int peer = sessions->chat_peer[slot];
+    sessions->chat_peer[slot] = 0;
+    if (peer)
+        sessions->chat_peer[peer] = 0;
+    return peer;
+}
+
 /** Xác minh trước khi kiểm tra phiên trùng để tránh tiết lộ trạng thái tài khoản. */
 static json_t *login_user(sqlite3 *db, struct sessions *sessions, int slot,
                           json_t *id, json_t *data) {
@@ -203,9 +211,23 @@ static json_t *group_response(json_t *id, enum group_result result) {
     }
 }
 
+/** Tra tên đăng nhập chính xác. ID 0 biểu thị không tìm thấy tài khoản. */
+static int find_invitee(sqlite3 *db, const char *username, sqlite3_int64 *user_id) {
+    sqlite3_stmt *stmt = NULL;
+    int status = sqlite3_prepare_v2(db, "SELECT id FROM users WHERE username=?", -1,
+                                   &stmt, NULL);
+    if (status == SQLITE_OK)
+        status = sqlite3_bind_text(stmt, 1, username, -1, SQLITE_STATIC);
+    if (status == SQLITE_OK)
+        status = sqlite3_step(stmt);
+    *user_id = status == SQLITE_ROW ? sqlite3_column_int64(stmt, 0) : 0;
+    sqlite3_finalize(stmt);
+    return status == SQLITE_ROW || status == SQLITE_DONE;
+}
+
 /** Kiểm tra dữ liệu trước khi gọi thao tác thành viên tương ứng. */
 static json_t *manage_group(sqlite3 *db, sqlite3_int64 user_id, const char *action,
-                            json_t *id, json_t *data) {
+                            json_t *id, json_t *data, sqlite3_int64 *invited_user) {
     if (!user_id)
         return error_response(id, "NOT_AUTHENTICATED", "Bạn chưa đăng nhập.");
 
@@ -215,9 +237,19 @@ static json_t *manage_group(sqlite3 *db, sqlite3_int64 user_id, const char *acti
 
     if (strcmp(action, "invite_member") == 0) {
         sqlite3_int64 invitee_id = read_id(data, "invitee_id");
-        if (!invitee_id)
-            return error_response(id, "INVALID_REQUEST", "invitee_id phải là ID hợp lệ.");
-        return group_response(id, group_invite(db, user_id, group_id, invitee_id));
+        if (json_object_get(data, "invitee_username")) {
+            const char *username = json_string_value(json_object_get(data, "invitee_username"));
+            if (!username || !*username || json_object_get(data, "invitee_id"))
+                return error_response(id, "INVALID_REQUEST", "Hãy gửi một tên đăng nhập hợp lệ.");
+            if (!find_invitee(db, username, &invitee_id))
+                return group_response(id, GROUP_ERROR);
+        } else if (!invitee_id) {
+            return error_response(id, "INVALID_REQUEST", "Cần tên đăng nhập hoặc ID người nhận.");
+        }
+        enum group_result result = group_invite(db, user_id, group_id, invitee_id);
+        if (result == GROUP_OK)
+            *invited_user = invitee_id;
+        return group_response(id, result);
     }
     if (strcmp(action, "reply_group_invite") == 0) {
         json_t *accept = json_object_get(data, "accept");
@@ -496,6 +528,72 @@ static json_t *manage_friend(sqlite3 *db, sqlite3_int64 actor, const char *actio
     }
 }
 
+/** Trả lời mời đang chờ của tài khoản đăng nhập, theo ID nhóm. */
+static json_t *list_group_invites(sqlite3 *db, sqlite3_int64 user_id, json_t *id, json_t *data) {
+    if (!user_id)
+        return error_response(id, "NOT_AUTHENTICATED", "Bạn chưa đăng nhập.");
+
+    sqlite3_int64 after_id = read_id(data, "after_id");
+    if (json_object_get(data, "after_id") && !after_id)
+        return error_response(id, "INVALID_REQUEST", "after_id phải là ID hợp lệ.");
+
+    const char *sql = "SELECT g.id,g.name,u.username FROM group_invites i "
+                      "JOIN chat_groups g ON g.id=i.group_id "
+                      "JOIN users u ON u.id=i.inviter_id "
+                      "WHERE i.invitee_id=?1 AND i.group_id>?2 ORDER BY i.group_id LIMIT 51";
+    sqlite3_stmt *stmt = NULL;
+    json_t *invites = json_array();
+    int status = invites ? sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) : SQLITE_NOMEM;
+    if (status == SQLITE_OK)
+        status = sqlite3_bind_int64(stmt, 1, user_id);
+    if (status == SQLITE_OK)
+        status = sqlite3_bind_int64(stmt, 2, after_id);
+
+    sqlite3_int64 last_id = 0;
+    if (status == SQLITE_OK) {
+        while ((status = sqlite3_step(stmt)) == SQLITE_ROW) {
+            if (json_array_size(invites) == 50)
+                break;
+            last_id = sqlite3_column_int64(stmt, 0);
+            json_t *invite = json_pack("{s:I,s:s,s:s}", "group_id", (json_int_t)last_id,
+                "group_name", (const char *)sqlite3_column_text(stmt, 1),
+                "inviter_username", (const char *)sqlite3_column_text(stmt, 2));
+            if (!invite || json_array_append_new(invites, invite) < 0) {
+                status = SQLITE_NOMEM;
+                break;
+            }
+        }
+    }
+    sqlite3_finalize(stmt);
+    if (status != SQLITE_DONE && status != SQLITE_ROW) {
+        json_decref(invites);
+        return error_response(id, "INTERNAL_ERROR", "Không thể lấy lời mời nhóm.");
+    }
+    return success_response(id, json_pack("{s:o,s:o}", "invites", invites,
+        "next_after_id", status == SQLITE_ROW ? json_integer(last_id) : json_null()));
+}
+
+/** Ghép hai phiên online đang rảnh vào một cuộc trò chuyện. */
+static json_t *start_chat(struct sessions *sessions, int slot, json_t *id, json_t *data) {
+    if (!sessions->user_id[slot])
+        return error_response(id, "NOT_AUTHENTICATED", "Bạn chưa đăng nhập.");
+
+    sqlite3_int64 peer_id = read_id(data, "peer_id");
+    if (!peer_id || peer_id == sessions->user_id[slot])
+        return error_response(id, "INVALID_REQUEST", "peer_id phải là ID của người khác.");
+    int peer = session_find(sessions, peer_id);
+    if (!peer)
+        return error_response(id, "PEER_OFFLINE", "Người này hiện không online.");
+    if (sessions->chat_peer[slot] == peer)
+        return success_response(id, json_object());
+    if (sessions->chat_peer[slot] || sessions->chat_peer[peer])
+        return error_response(id, "CHAT_BUSY", "Một trong hai người đang có cuộc trò chuyện.");
+
+    sessions->chat_peer[slot] = peer;
+    sessions->chat_peer[peer] = slot;
+    return success_response(id, json_object());
+}
+
 /** Kiểm tra các trường chung trước khi chuyển yêu cầu tới từng nghiệp vụ. */
 static json_t *dispatch(sqlite3 *db, struct sessions *sessions, int slot,
                         json_t *request, struct protocol_event *event) {
@@ -535,8 +633,19 @@ static json_t *dispatch(sqlite3 *db, struct sessions *sessions, int slot,
     if (strcmp(action, "send_friend_request") == 0 ||
         strcmp(action, "reply_friend_request") == 0 || strcmp(action, "remove_friend") == 0)
         return manage_friend(db, sessions->user_id[slot], action, id, data, event);
+    if (strcmp(action, "start_chat") == 0)
+        return start_chat(sessions, slot, id, data);
+    if (strcmp(action, "stop_chat") == 0) {
+        if (!sessions->user_id[slot])
+            return error_response(id, "NOT_AUTHENTICATED", "Bạn chưa đăng nhập.");
+        if (session_end_chat(sessions, slot))
+            log_activity(db, sessions->user_id[slot], "stop_chat", 1);
+        return success_response(id, json_object());
+    }
     if (strcmp(action, "list_groups") == 0)
         return list_groups(db, sessions->user_id[slot], id, data);
+    if (strcmp(action, "list_group_invites") == 0)
+        return list_group_invites(db, sessions->user_id[slot], id, data);
     if (strcmp(action, "group_history") == 0)
         return group_history(db, sessions->user_id[slot], id, data);
     if (strcmp(action, "create_group") == 0)
@@ -545,7 +654,8 @@ static json_t *dispatch(sqlite3 *db, struct sessions *sessions, int slot,
         return send_group_message(db, sessions->user_id[slot], id, data, &event->group_message_id);
     if (strcmp(action, "invite_member") == 0 || strcmp(action, "reply_group_invite") == 0 ||
         strcmp(action, "remove_member") == 0 || strcmp(action, "leave_group") == 0)
-        return manage_group(db, sessions->user_id[slot], action, id, data);
+        return manage_group(db, sessions->user_id[slot], action, id, data,
+                            &event->group_invitee_id);
     if (strcmp(action, "ping") == 0)
         return success_response(id, json_pack("{s:b}", "pong", 1));
 

@@ -10,15 +10,20 @@
 /** Chỉ số phiên trùng với slot poll(). ID 0 biểu thị socket chưa đăng nhập. */
 struct sessions {
     sqlite3_int64 user_id[MAX_CLIENTS + 1];
+    int chat_peer[MAX_CLIENTS + 1]; /* Slot đối phương, bằng 0 nếu không chat. */
 };
 
 /** Trả về slot đang giữ phiên của tài khoản hoặc 0 nếu offline. */
 int session_find(const struct sessions *sessions, sqlite3_int64 user_id);
 
+/** Xóa liên kết của cả hai phiên và trả slot đối phương. */
+int session_end_chat(struct sessions *sessions, int slot);
+
 /** Dữ liệu để vòng lặp socket phát sự kiện sau khi nghiệp vụ đã commit. */
 struct protocol_event {
     sqlite3_int64 group_message_id;
     sqlite3_int64 recipient_id;
+    sqlite3_int64 group_invitee_id;
     const char *friend_action;
 };
 
