@@ -132,7 +132,8 @@ const removedGroups = new Set<number>();
 const privateMessages = new Map<number, Map<number, ChatMessage>>();
 const storedPrivate = new Set<number>();
 const deliveredPrivate = new Set<number>();
-const unreadPeers = new Set<number>();
+const unreadPeers = new Map<number, number>();
+const unreadGroups = new Map<number, number>();
 let loginEvents: ServerEvent[] | undefined;
 const presence = new Map<number, boolean>();
 const incomingInvites = new Map<number, GroupInvite>();
@@ -163,6 +164,7 @@ function endSession() {
   storedPrivate.clear();
   deliveredPrivate.clear();
   unreadPeers.clear();
+  unreadGroups.clear();
   loginEvents = undefined;
   element("private-messages").replaceChildren();
   presence.clear();
@@ -285,6 +287,17 @@ function emptyList(container: HTMLElement, message: string) {
   container.append(text);
 }
 
+/** Hiện số tin chưa đọc trong phiên, giữ số chính xác trong nhãn trợ năng. */
+function appendUnreadBadge(parent: HTMLElement, count: number | undefined) {
+  if (!count) return;
+  const badge = document.createElement("span");
+  badge.className = "unread-count chat-pending";
+  badge.textContent = count > 99 ? "99+" : String(count);
+  badge.setAttribute("aria-label", count + " tin chưa đọc");
+  badge.title = count + " tin chưa đọc";
+  parent.append(badge);
+}
+
 function renderGroups() {
   const container = element("groups");
   container.replaceChildren();
@@ -299,6 +312,7 @@ function renderGroups() {
     name.className = "group-name";
     name.textContent = group.name;
     button.append(avatar(group.name), name);
+    appendUnreadBadge(button, unreadGroups.get(group.group_id));
     button.setAttribute("aria-current", String(element("private-conversation").hidden
       && active?.group_id === group.group_id));
     button.onclick = () => selectGroup(group);
@@ -341,12 +355,13 @@ function renderFriends() {
     detail.className = online(friend) ? "presence online" : "presence";
     text.append(name, detail);
     const waiting = incomingChat && privatePeer === friend.user_id;
-    if (waiting || unreadPeers.has(friend.user_id)) {
+    if (waiting) {
       const badge = document.createElement("small");
       badge.className = "chat-pending";
-      badge.textContent = unreadPeers.has(friend.user_id) ? "Có tin mới" : "Muốn trò chuyện";
+      badge.textContent = "Muốn trò chuyện";
       text.append(badge);
     }
+    appendUnreadBadge(name, unreadPeers.get(friend.user_id));
     row.append(avatar(friend.username), text);
     const actions = document.createElement("div");
     actions.className = "contact-actions";
@@ -475,6 +490,8 @@ function showPrivateChat(peer?: number) {
     unreadPeers.delete(peer);
     renderPrivateMessages(peer);
   }
+  // Đóng chat riêng sẽ hiện lại nhóm đã chọn trước đó.
+  if (!peer && active && unreadGroups.delete(active.group_id)) renderMessages();
   element("group-conversation").hidden = !!peer;
   updateChatButtons();
   renderGroups();
@@ -780,8 +797,8 @@ function updateHeader() {
 }
 
 function selectGroup(group: Group | undefined) {
-  if (group) showPrivateChat();
   active = group;
+  if (group) showPrivateChat();
   beforeId = null;
   historyVersion++;
   bodyInput.value = "";
@@ -985,8 +1002,8 @@ function handleEvent(event: ServerEvent) {
         const atBottom = privateThread.scrollHeight - privateThread.scrollTop - privateThread.clientHeight < 80;
         renderPrivateMessages(peer);
         if (atBottom) privateThread.scrollTop = privateThread.scrollHeight;
-      } else if (!unreadPeers.has(peer)) {
-        unreadPeers.add(peer);
+      } else {
+        unreadPeers.set(peer, (unreadPeers.get(peer) ?? 0) + 1);
         renderFriends();
       }
     }
@@ -1019,6 +1036,7 @@ function handleEvent(event: ServerEvent) {
     if (change === "removed" && user_id === account.user_id) {
       removedGroups.add(group_id);
       savedMessages.delete(group_id);
+      unreadGroups.delete(group_id);
       groups = groups.filter((group) => group.group_id !== group_id);
       if (active?.group_id === group_id) {
         membersDialog.close();
@@ -1055,16 +1073,20 @@ function handleEvent(event: ServerEvent) {
     renderFriends();
   }
   if (event.action === "group_message") {
-    if (removedGroups.has(event.data.group_id)) {
+    const { group_id, message_id } = event.data;
+    if (removedGroups.has(group_id) || savedMessages.get(group_id)?.has(message_id)) {
       acknowledge(event.data.message_id);
       return;
     }
     addMessages(event.data.group_id, [event.data]);
     acknowledge(event.data.message_id);
-    if (active?.group_id === event.data.group_id) {
+    if (!viewedPeer && active?.group_id === group_id) {
       const atBottom = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 80;
       renderMessages();
       if (atBottom) thread.scrollTop = thread.scrollHeight;
+    } else {
+      unreadGroups.set(group_id, (unreadGroups.get(group_id) ?? 0) + 1);
+      renderGroups();
     }
   }
 }
@@ -1154,6 +1176,7 @@ async function submitAction() {
   if (action === "leave_group" && group) {
     removedGroups.add(group.group_id);
     savedMessages.delete(group.group_id);
+    unreadGroups.delete(group.group_id);
     groups = groups.filter((item) => item.group_id !== group.group_id);
     if (active?.group_id === group.group_id) selectGroup(undefined);
   }

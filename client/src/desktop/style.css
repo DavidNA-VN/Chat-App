@@ -183,6 +183,19 @@ label { display: grid; gap: 6px; font-weight: 600; }
 .presence:not(.online)::before { color: var(--offline); }
 .presence.online::before { background: currentColor; }
 .chat-pending { color: var(--primary); font-weight: 600; }
+.unread-count {
+  display: inline-block;
+  min-width: 21px;
+  padding: 0 6px;
+  border-radius: 12px;
+  background: var(--primary);
+  color: white;
+  font: 600 12px/21px "Be Vietnam Pro", sans-serif;
+  text-align: center;
+  white-space: nowrap;
+}
+.group .unread-count { flex: none; margin-left: auto; }
+.contact .unread-count { margin-left: 6px; }
 .contact-actions { flex: none; margin-left: auto; }
 .contact-actions button { --button-font-size: 12px; padding: 6px 8px; }
 .private-chat { margin: 10px 0; padding: 10px; background: var(--soft); border-radius: 10px; }
