@@ -83,6 +83,7 @@ static json_t *login_user(sqlite3 *db, struct sessions *sessions, int slot,
     if (session_find(sessions, user_id))
         return error_response(id, "ACCOUNT_ONLINE", "Tài khoản đang đăng nhập ở nơi khác.");
 
+    sessions->last_queued[slot] = 0;
     sessions->user_id[slot] = user_id;
     return success_response(id, json_pack("{s:I,s:s}", "user_id",
                             (json_int_t)user_id, "username", username));
@@ -292,7 +293,8 @@ static json_t *send_group_message(sqlite3 *db, sqlite3_int64 user_id, json_t *id
         return error_response(id, "INVALID_MESSAGE", "Tin nhắn cần từ 1 đến 4096 byte.");
     if (result != GROUP_OK)
         return group_response(id, result);
-    return success_response(id, json_pack("{s:I}", "message_id", (json_int_t)*message_id));
+    return success_response(id, json_pack("{s:I,s:s}", "message_id", (json_int_t)*message_id,
+                                          "status", "stored"));
 }
 
 /** Phân trang theo ID. Chỉ hiển thị trạng thái trực tuyến của bạn bè. */
@@ -418,8 +420,51 @@ static json_t *send_private_message(sqlite3 *db, sqlite3_int64 user_id, json_t *
         return error_response(id, "NOT_FRIENDS", "Chỉ có thể nhắn tin cho bạn bè.");
     if (result != PRIVATE_OK)
         return error_response(id, "INTERNAL_ERROR", "Không thể lưu tin nhắn.");
-    return success_response(id, json_pack("{s:I,s:I}", "message_id", (json_int_t)*message_id,
-                                          "created_at", (json_int_t)created_at));
+    return success_response(id, json_pack("{s:I,s:I,s:s}", "message_id", (json_int_t)*message_id,
+                                          "created_at", (json_int_t)created_at, "status", "stored"));
+}
+
+/**
+ * Xác nhận từng tin theo tài khoản của socket, không tin user_id do client gửi.
+ * DELETE ... RETURNING chỉ báo cho người gửi khi thực sự xóa một mục chờ.
+ * ACK lặp hoặc sai người nhận không thay đổi dữ liệu và không phát sự kiện.
+ */
+static json_t *ack_message(sqlite3 *db, const struct sessions *sessions, int slot,
+                           json_t *id, json_t *data, struct protocol_event *event) {
+    sqlite3_int64 user_id = sessions->user_id[slot];
+    if (!user_id)
+        return error_response(id, "NOT_AUTHENTICATED", "Bạn chưa đăng nhập.");
+    sqlite3_int64 message_id = read_id(data, "message_id");
+    if (!message_id)
+        return error_response(id, "INVALID_REQUEST", "message_id không hợp lệ.");
+
+    const char *sql = "DELETE FROM pending_message_deliveries "
+                      "WHERE user_id=?1 AND message_id=?2 AND message_id<=?3 "
+                      "RETURNING (SELECT sender_id FROM messages WHERE id=?2)";
+    sqlite3_stmt *stmt = NULL;
+    int status = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
+    if (status == SQLITE_OK)
+        status = sqlite3_bind_int64(stmt, 1, user_id);
+    if (status == SQLITE_OK)
+        status = sqlite3_bind_int64(stmt, 2, message_id);
+    if (status == SQLITE_OK)
+        status = sqlite3_bind_int64(stmt, 3, sessions->last_queued[slot]);
+    if (status == SQLITE_OK)
+        status = sqlite3_step(stmt);
+    sqlite3_int64 sender = 0;
+    if (status == SQLITE_ROW) {
+        sender = sqlite3_column_int64(stmt, 0);
+        status = sqlite3_step(stmt);
+    }
+    sqlite3_finalize(stmt);
+    if (status != SQLITE_DONE)
+        return error_response(id, "INTERNAL_ERROR", "Không thể xác nhận tin nhắn.");
+    if (sender) {
+        event->ack_message_id = message_id;
+        event->ack_sender_id = sender;
+    }
+    return success_response(id, json_pack("{s:I,s:b}", "message_id", (json_int_t)message_id,
+                                          "acknowledged", sender != 0));
 }
 
 /**
@@ -683,6 +728,8 @@ static json_t *dispatch(sqlite3 *db, struct sessions *sessions, int slot,
         return list_groups(db, sessions->user_id[slot], id, data);
     if (strcmp(action, "list_group_invites") == 0)
         return list_group_invites(db, sessions->user_id[slot], id, data);
+    if (strcmp(action, "ack_message") == 0)
+        return ack_message(db, sessions, slot, id, data, event);
     if (strcmp(action, "group_history") == 0 || strcmp(action, "private_history") == 0)
         return message_history(db, sessions->user_id[slot], id, data, strcmp(action, "group_history") == 0);
     if (strcmp(action, "send_private_message") == 0)

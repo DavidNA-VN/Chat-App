@@ -7,6 +7,8 @@ type ServerEvent =
   | { action: "presence"; data: { user_id: number; online: boolean } }
   | { action: "group_invite" }
   | { action: "chat_started" | "chat_ended"; data: { peer_id: number; reason: string } }
+  | { action: "private_message"; data: ChatMessage & { recipient_id: number } }
+  | { action: "message_delivered"; data: { message_id: number; recipient_id: number; status: "delivered" } }
   | { action: "group_message"; data: ChatMessage & { group_id: number } };
 
 declare const chat: {
@@ -93,10 +95,14 @@ let foundFriend: Account | undefined;
 let registering = false;
 let beforeId: number | null = null;
 let privatePeer: number | undefined;
+let viewedPeer: number | undefined; // Có thể xem tin đã nhận khi người gửi offline.
 let incomingChat = false;
 let switchingChat = false;
 let historyVersion = 0;
 const savedMessages = new Map<number, Map<number, ChatMessage>>();
+const privateMessages = new Map<number, Map<number, ChatMessage>>();
+const unreadPeers = new Set<number>();
+let loginEvents: ServerEvent[] | undefined;
 const presence = new Map<number, boolean>();
 const incomingInvites = new Map<number, GroupInvite>();
 let inviteVersion = 0;
@@ -106,11 +112,15 @@ function endSession() {
   active = undefined;
   privatePeer = undefined;
   incomingChat = false;
-  showPrivateChat(false);
+  showPrivateChat();
   historyVersion++;
   groups = [];
   friends = [];
   savedMessages.clear();
+  privateMessages.clear();
+  unreadPeers.clear();
+  loginEvents = undefined;
+  element("private-messages").replaceChildren();
   presence.clear();
   incomingInvites.clear();
   inviteVersion++;
@@ -168,7 +178,16 @@ authForm.onsubmit = (event) => {
     catch { throw new Error("Chưa thể mở Trạm. Vui lòng thử lại."); }
     const credentials = { username: String(form.get("username")), password: String(form.get("password")) };
     if (registering) await request("register", credentials);
-    account = await request<Account>("login", credentials);
+    // IPC có thể chuyển event trước khi Promise đăng nhập được giải quyết.
+    const waiting: ServerEvent[] = [];
+    loginEvents = waiting;
+    try {
+      const user = await request<Account>("login", credentials);
+      if (loginEvents !== waiting) return;
+      account = user;
+    } finally {
+      if (loginEvents === waiting) loginEvents = undefined;
+    }
     loginPassword.value = "";
     setPasswordVisible(false);
     element("account-name").textContent = account.username;
@@ -179,6 +198,7 @@ authForm.onsubmit = (event) => {
     element("logout").hidden = false;
     feedback(notice);
     selectGroup(undefined);
+    for (const event of waiting) handleEvent(event);
     renderFriends();
     void refreshInvites();
     try { await refreshLists(); } catch (error) { feedback(notice, errorText(error)); }
@@ -246,7 +266,7 @@ function renderFriends() {
   element("private-peer").textContent = privatePeer
     ? incomingChat ? peerName(privatePeer) + " muốn trò chuyện" : "Đang trò chuyện với " + peerName(privatePeer)
     : "";
-  if (privatePeer) element("private-title").textContent = peerName(privatePeer);
+  if (viewedPeer) element("private-title").textContent = peerName(viewedPeer);
   element("all-friends").textContent = "Tất cả " + friends.length;
   element("online-friends").textContent = "Trực tuyến " + friends.filter(online).length;
   const term = searchText(friendSearch.value);
@@ -268,21 +288,27 @@ function renderFriends() {
     detail.className = online(friend) ? "presence online" : "presence";
     text.append(name, detail);
     const waiting = incomingChat && privatePeer === friend.user_id;
-    if (waiting) {
+    if (waiting || unreadPeers.has(friend.user_id)) {
       const badge = document.createElement("small");
       badge.className = "chat-pending";
-      badge.textContent = "Muốn trò chuyện";
+      badge.textContent = unreadPeers.has(friend.user_id) ? "Có tin mới" : "Muốn trò chuyện";
       text.append(badge);
     }
     row.append(avatar(friend.username), text);
-    if (online(friend) || privatePeer === friend.user_id) {
+    const preview = privateMessages.has(friend.user_id) && privatePeer !== friend.user_id
+      && (!online(friend) || unreadPeers.has(friend.user_id));
+    if (preview || online(friend) || privatePeer === friend.user_id) {
       const actions = document.createElement("div");
       actions.className = "contact-actions";
       const start = document.createElement("button");
-      start.textContent = waiting ? "Mở chat" : "Trò chuyện";
+      start.textContent = preview ? "Xem tin" : waiting ? "Mở chat" : "Trò chuyện";
       start.setAttribute("aria-label", "Mở trò chuyện với " + friend.username);
       start.onclick = () => {
-        if (!switchingChat) void run(start, notice, () => openFriendChat(friend.user_id));
+        if (switchingChat) return;
+        if (preview) {
+          showPrivateChat(friend.user_id);
+          renderFriends();
+        } else void run(start, notice, () => openFriendChat(friend.user_id));
       };
       actions.append(start);
       row.append(actions);
@@ -353,10 +379,17 @@ function peerName(id: number) {
   return friends.find((friend) => friend.user_id === id)?.username ?? "người dùng";
 }
 
-function showPrivateChat(open: boolean) {
-  element("private-conversation").hidden = !open;
-  element("group-conversation").hidden = open;
-  element("open-private-chat").hidden = open;
+/** Xem tin chờ không bắt buộc mở phiên online hoặc dừng phiên với người khác. */
+function showPrivateChat(peer?: number) {
+  viewedPeer = peer;
+  element("private-conversation").hidden = !peer;
+  if (peer) {
+    unreadPeers.delete(peer);
+    renderPrivateMessages(peer);
+    element("stop-chat").textContent = peer === privatePeer ? "Dừng trò chuyện" : "Đóng";
+  }
+  element("group-conversation").hidden = !!peer;
+  element("open-private-chat").hidden = !!peer && peer === privatePeer;
   renderGroups();
 }
 
@@ -371,7 +404,7 @@ async function openFriendChat(peerId: number) {
         if (account !== session) return;
         privatePeer = undefined;
         incomingChat = false;
-        showPrivateChat(false);
+        showPrivateChat();
         renderFriends();
       }
       await request("start_chat", { peer_id: peerId });
@@ -379,7 +412,7 @@ async function openFriendChat(peerId: number) {
       privatePeer = peerId;
     }
     incomingChat = false;
-    showPrivateChat(true);
+    showPrivateChat(peerId);
     renderFriends();
   } finally {
     switchingChat = false;
@@ -392,11 +425,15 @@ element("open-private-chat").onclick = () => {
 
 element<HTMLButtonElement>("stop-chat").onclick = (event) => {
   if (switchingChat) return;
+  if (viewedPeer !== privatePeer) {
+    showPrivateChat();
+    return;
+  }
   void run(event.currentTarget as HTMLButtonElement, notice, async () => {
     await request("stop_chat");
     privatePeer = undefined;
     incomingChat = false;
-    showPrivateChat(false);
+    showPrivateChat();
     renderFriends();
     feedback(notice, "Đã dừng cuộc trò chuyện.");
   });
@@ -447,7 +484,7 @@ function updateHeader() {
 }
 
 function selectGroup(group: Group | undefined) {
-  if (group) showPrivateChat(false);
+  if (group) showPrivateChat();
   active = group;
   beforeId = null;
   historyVersion++;
@@ -485,7 +522,18 @@ function renderMessages() {
   empty.hidden = list.length > 0;
   empty.querySelector("h2")!.textContent = active ? "Chưa có tin nhắn" : "Chưa chọn nhóm";
   empty.querySelector("p")!.textContent = active ? "Gửi tin nhắn đầu tiên cho nhóm." : "Chọn một nhóm ở bên trái hoặc tạo nhóm mới.";
-  const container = element("messages");
+  renderBubbles(element("messages"), list);
+}
+
+/** Hiển thị tin đã nhận trong phiên, không tự chuyển cuộc trò chuyện. */
+function renderPrivateMessages(peer: number) {
+  const list = [...(privateMessages.get(peer)?.values() ?? [])];
+  element("private-empty").hidden = list.length > 0;
+  renderBubbles(element("private-messages"), list);
+}
+
+/** Dùng chung cách hiển thị nội dung dạng văn bản cho tin nhóm và tin riêng. */
+function renderBubbles(container: HTMLElement, list: ChatMessage[]) {
   container.replaceChildren();
   for (const message of list) {
     const row = document.createElement("article");
@@ -548,8 +596,38 @@ element<HTMLFormElement>("composer").onsubmit = (event) => {
   });
 };
 
-chat.onEvent((event) => {
-  if (!account) return;
+/** ACK xác nhận client đã nhận tin, độc lập với việc người dùng đã đọc hay chưa. */
+function acknowledge(messageId: number) {
+  const session = account;
+  void request("ack_message", { message_id: messageId }).catch((error) => {
+    if (session === account) feedback(notice, errorText(error));
+  });
+}
+
+/** Tin giao lại dùng cùng ID. Luôn gửi lại ACK kể cả khi đã có tin trong bộ nhớ. */
+function handleEvent(event: ServerEvent) {
+  if (!account) {
+    loginEvents?.push(event);
+    return;
+  }
+  if (event.action === "private_message") {
+    const message = event.data;
+    if (message.recipient_id !== account.user_id) return;
+    const peer = message.sender_id;
+    const messages = privateMessages.get(peer) ?? new Map<number, ChatMessage>();
+    if (!messages.has(message.message_id)) {
+      messages.set(message.message_id, message);
+      privateMessages.set(peer, messages);
+      if (viewedPeer === peer) {
+        renderPrivateMessages(peer);
+      } else if (!unreadPeers.has(peer)) {
+        unreadPeers.add(peer);
+        renderFriends();
+      }
+    }
+    acknowledge(message.message_id);
+    return;
+  }
   if (event.action === "chat_started") {
     privatePeer = event.data.peer_id;
     incomingChat = true;
@@ -558,7 +636,7 @@ chat.onEvent((event) => {
   if (event.action === "chat_ended" && privatePeer === event.data.peer_id) {
     privatePeer = undefined;
     incomingChat = false;
-    showPrivateChat(false);
+    if (viewedPeer === event.data.peer_id) showPrivateChat();
     renderFriends();
     const reason = event.data.reason === "stopped" ? " đã dừng trò chuyện."
       : event.data.reason === "logout" ? " đã đăng xuất." : " đã mất kết nối.";
@@ -573,13 +651,15 @@ chat.onEvent((event) => {
   }
   if (event.action === "group_message") {
     addMessages(event.data.group_id, [event.data]);
+    acknowledge(event.data.message_id);
     if (active?.group_id === event.data.group_id) {
       const atBottom = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 80;
       renderMessages();
       if (atBottom) thread.scrollTop = thread.scrollHeight;
     }
   }
-});
+}
+chat.onEvent(handleEvent);
 chat.onClose(() => {
   endSession();
   feedback(notice, "Phiên làm việc đã kết thúc. Vui lòng đăng nhập lại.");

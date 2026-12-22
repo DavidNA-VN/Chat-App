@@ -90,7 +90,8 @@
         <button id="stop-chat">Dừng trò chuyện</button>
       </header>
       <div class="thread">
-        <div class="empty"><span class="mark big" aria-hidden="true"></span><h2>Đã mở cuộc trò chuyện</h2><p id="private-unavailable">Tính năng gửi tin nhắn riêng đang được cập nhật.</p></div>
+        <div class="empty" id="private-empty"><span class="mark big" aria-hidden="true"></span><h2>Đã mở cuộc trò chuyện</h2><p id="private-unavailable">Tính năng gửi tin nhắn riêng đang được cập nhật.</p></div>
+        <div id="private-messages"></div>
       </div>
       <div class="composer">
         <div><textarea id="private-body" rows="1" aria-label="Tin nhắn riêng" placeholder="Nhập tin nhắn…" disabled aria-describedby="private-unavailable"></textarea><button class="primary" type="button" disabled>Gửi</button></div>

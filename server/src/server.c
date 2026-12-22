@@ -18,10 +18,12 @@
 #include <string.h>
 #include <unistd.h>
 
+#define DELIVERY_BATCH 8 /* Giới hạn số tin đọc từ SQLite trong một lượt poll. */
 #define OUTPUT_LIMIT (1024 * 1024) /* Giới hạn 1 MiB chờ gửi cho mỗi client. */
 
 struct client {
     struct frame_reader reader;
+    int has_pending; /* Còn tin cần lấy từ SQLite cho phiên này. */
     uint8_t *output;
     size_t length;
     size_t sent; /* Dữ liệu chờ gửi nằm trong output[sent..length). */
@@ -130,50 +132,94 @@ static void notify_presence(struct server *server, sqlite3_int64 user_id, int on
     sqlite3_finalize(stmt);
 }
 
-/**
- * @brief Xếp tin riêng hoặc tin nhóm đã lưu vào hàng đợi socket của các người nhận online.
- * @param[in,out] server Kết nối SQLite, phiên đăng nhập và các bộ đệm gửi.
- * @param[in] message_id ID tin đã commit cùng danh sách người nhận.
- */
-static void notify_message(struct server *server, sqlite3_int64 message_id) {
-    const char *sql = "SELECT p.user_id, m.group_id, m.sender_id, m.body, m.created_at, m.recipient_id "
-                      "FROM pending_message_deliveries p JOIN messages m ON m.id=p.message_id "
-                      "WHERE p.message_id=? AND (m.group_id IS NOT NULL OR m.recipient_id=p.user_id)";
+/** Đánh thức đúng các phiên online có tin mới, kể cả khi đang tải tin cũ. */
+static void schedule_message(struct server *server, sqlite3_int64 message_id) {
+    const char *sql = "SELECT user_id FROM pending_message_deliveries WHERE message_id=?";
     sqlite3_stmt *stmt = NULL;
-    char *event = NULL;
     int status = sqlite3_prepare_v2(server->db, sql, -1, &stmt, NULL);
     if (status == SQLITE_OK)
         status = sqlite3_bind_int64(stmt, 1, message_id);
     if (status == SQLITE_OK) {
         while ((status = sqlite3_step(stmt)) == SQLITE_ROW) {
             int slot = session_find(&server->sessions, sqlite3_column_int64(stmt, 0));
-            if (!slot)
-                continue;
-            if (!event) {
-                int group = sqlite3_column_type(stmt, 1) != SQLITE_NULL;
-                json_t *message = json_pack("{s:s,s:s,s:{s:I,s:I,s:I,s:s,s:I}}",
-                    "type", "event", "action", group ? "group_message" : "private_message", "data",
-                    "message_id", (json_int_t)message_id,
-                    group ? "group_id" : "recipient_id",
-                    (json_int_t)sqlite3_column_int64(stmt, group ? 1 : 5),
-                    "sender_id", (json_int_t)sqlite3_column_int64(stmt, 2),
-                    "body", (const char *)sqlite3_column_text(stmt, 3),
-                    "created_at", (json_int_t)sqlite3_column_int64(stmt, 4));
-                event = message ? json_dumps(message, JSON_COMPACT) : NULL;
-                json_decref(message);
-                if (!event) {
-                    fprintf(stderr, "Cannot encode message event.\n");
-                    break;
-                }
-            }
-            if (queue_message(&server->clients[slot], event) < 0)
-                shutdown(server->sockets[slot].fd, SHUT_RDWR);
+            if (slot)
+                server->clients[slot].has_pending = 1;
         }
     }
-    if (status != SQLITE_DONE && status != SQLITE_ROW)
-        fprintf(stderr, "Cannot notify recipients: %s\n", sqlite3_errmsg(server->db));
-    free(event);
+    if (status != SQLITE_DONE)
+        fprintf(stderr, "Cannot schedule message: %s\n", sqlite3_errmsg(server->db));
     sqlite3_finalize(stmt);
+}
+
+/** Dùng cùng định dạng event và message_id cho lần phát đầu và các lần giao lại. */
+static int queue_delivery(struct client *client, sqlite3_stmt *row) {
+    int group = sqlite3_column_type(row, 1) != SQLITE_NULL;
+    json_t *message = json_pack("{s:s,s:s,s:{s:I,s:I,s:I,s:s,s:I}}",
+        "type", "event", "action", group ? "group_message" : "private_message", "data",
+        "message_id", (json_int_t)sqlite3_column_int64(row, 0),
+        group ? "group_id" : "recipient_id", (json_int_t)sqlite3_column_int64(row, group ? 1 : 5),
+        "sender_id", (json_int_t)sqlite3_column_int64(row, 2),
+        "body", (const char *)sqlite3_column_text(row, 3),
+        "created_at", (json_int_t)sqlite3_column_int64(row, 4));
+    char *text = message ? json_dumps(message, JSON_COMPACT) : NULL;
+    json_decref(message);
+    int result = text ? queue_message(client, text) : -1;
+    free(text);
+    return result;
+}
+
+/**
+ * Mỗi lượt poll chỉ xếp một lô nhỏ để client chậm không chiếm hết bộ đệm.
+ * Mốc ID chỉ sống trong phiên. Mất kết nối trước ACK thì SQLite vẫn giữ tin.
+ * Kiểm tra lại mốc tham gia nhóm để không giao lịch sử trước khi vào nhóm.
+ */
+static int deliver_pending(struct server *server, int slot) {
+    struct client *client = &server->clients[slot];
+    if (!client->has_pending || client->length - client->sent >= OUTPUT_LIMIT / 2)
+        return 0;
+
+    const char *sql =
+        "SELECT m.id,m.group_id,m.sender_id,m.body,m.created_at,m.recipient_id "
+        "FROM pending_message_deliveries p JOIN messages m ON m.id=p.message_id "
+        "WHERE p.user_id=?1 AND p.message_id>?2 AND (m.recipient_id=?1 OR EXISTS ("
+        "SELECT 1 FROM group_members g WHERE g.group_id=m.group_id AND g.user_id=?1 "
+        "AND m.id>g.history_after_id)) ORDER BY p.message_id LIMIT ?3";
+    sqlite3_int64 *cursor = &server->sessions.last_queued[slot];
+    sqlite3_stmt *stmt = NULL;
+    int status = sqlite3_prepare_v2(server->db, sql, -1, &stmt, NULL);
+    if (status == SQLITE_OK)
+        status = sqlite3_bind_int64(stmt, 1, server->sessions.user_id[slot]);
+    if (status == SQLITE_OK)
+        status = sqlite3_bind_int64(stmt, 2, *cursor);
+    if (status == SQLITE_OK)
+        status = sqlite3_bind_int(stmt, 3, DELIVERY_BATCH);
+    int count = 0;
+    if (status == SQLITE_OK) {
+        while ((status = sqlite3_step(stmt)) == SQLITE_ROW) {
+            if (queue_delivery(client, stmt) < 0)
+                break;
+            *cursor = sqlite3_column_int64(stmt, 0);
+            count++;
+        }
+    }
+    sqlite3_finalize(stmt);
+    client->has_pending = count == DELIVERY_BATCH;
+    return status == SQLITE_DONE ? 0 : -1;
+}
+
+/** Báo cho người gửi đang online sau ACK đầu tiên của từng người nhận. */
+static void notify_delivered(struct server *server, sqlite3_int64 recipient,
+                             const struct protocol_event *event) {
+    int slot = session_find(&server->sessions, event->ack_sender_id);
+    if (!slot)
+        return;
+    char text[192];
+    snprintf(text, sizeof(text),
+        "{\"type\":\"event\",\"action\":\"message_delivered\",\"data\":{"
+        "\"message_id\":%lld,\"recipient_id\":%lld,\"status\":\"delivered\"}}",
+        (long long)event->ack_message_id, (long long)recipient);
+    if (queue_message(&server->clients[slot], text) < 0)
+        shutdown(server->sockets[slot].fd, SHUT_RDWR);
 }
 
 /** Gửi sự kiện cuộc trò chuyện cho đúng socket đối phương. */
@@ -248,7 +294,9 @@ static int receive_frames(struct server *server, int slot) {
         sodium_memzero(payload, size);
         free(payload);
         if (event.message_id)
-            notify_message(server, event.message_id);
+            schedule_message(server, event.message_id);
+        if (event.ack_message_id)
+            notify_delivered(server, before, &event);
         if (event.friend_action)
             notify_friend(server, before, &event);
         /* Báo riêng cho người nhận để tải lại danh sách lời mời. */
@@ -266,8 +314,10 @@ static int receive_frames(struct server *server, int slot) {
         } else if (!chat_before && chat_after) {
             notify_chat(server, chat_after, after, "chat_started", "started");
         }
-        if (before != after)
+        if (before != after) {
+            client->has_pending = after != 0;
             notify_presence(server, before ? before : after, after != 0);
+        }
         if (!response)
             return -1;
         int queued = queue_message(client, response);
@@ -322,9 +372,15 @@ int main(int argc, char **argv) {
     int status = 0;
     for (;;) {
         /* Chỉ chờ POLLOUT khi hàng đợi còn dữ liệu để tránh lặp bận. */
-        for (int i = 1; i <= MAX_CLIENTS; i++)
+        for (int i = 1; i <= MAX_CLIENTS; i++) {
+            /* Phản hồi login đã vào bộ đệm trước mọi tin giao lại. */
+            if (deliver_pending(&server, i) < 0) {
+                disconnect(&server, i);
+                continue;
+            }
             sockets[i].events = POLLIN |
                 (clients[i].length > clients[i].sent ? POLLOUT : 0);
+        }
         if (poll(sockets, MAX_CLIENTS + 1, -1) < 0) {
             if (errno == EINTR)
                 continue;
