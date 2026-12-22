@@ -2,12 +2,9 @@ import { app, BrowserWindow, ipcMain, Menu } from "electron";
 import { spawn } from "node:child_process";
 import { watch } from "node:fs";
 import { join } from "node:path";
-import { connectTcp, type TcpClient } from "./tcp-client";
+import { startClient } from "./client-process";
 
-type Pending = { resolve: (value: unknown) => void; reject: (error: Error) => void;
-  timer: ReturnType<typeof setTimeout> };
-type Connection = { tcp?: TcpClient; next: number; pending: Map<number, Pending> };
-const connections = new Map<number, Connection>();
+const connections = new Map<number, ReturnType<typeof startClient>>();
 const desktopDir = join(__dirname, "../../src/desktop");
 
 /** Theo dõi giao diện khi chạy npm run dev. */
@@ -22,8 +19,7 @@ function watchInterface() {
     scheduled = setTimeout(() => {
       for (const window of BrowserWindow.getAllWindows()) {
         const id = window.webContents.id;
-        const connection = connections.get(id);
-        if (connection) closeConnection(id, connection);
+        closeConnection(id);
         window.webContents.reload();
       }
     }, 160);
@@ -44,71 +40,43 @@ function watchInterface() {
   });
 }
 
-function closeConnection(id: number, connection: Connection) {
-  if (connections.get(id) !== connection) return;
+/** Xóa tham chiếu trước khi đóng để tiến trình cũ không ảnh hưởng lần kết nối sau. */
+function closeConnection(id: number) {
+  const client = connections.get(id);
   connections.delete(id);
-  connection.tcp?.close();
-  for (const pending of connection.pending.values()) {
-    clearTimeout(pending.timer);
-    pending.reject(new Error("Kết nối đã đóng."));
-  }
-  connection.pending.clear();
+  client?.close();
 }
 
+/** Dùng chung kết quả ping khi một cửa sổ gọi kết nối nhiều lần liên tiếp. */
 ipcMain.handle("chat:connect", async ({ sender }) => {
-  const host = process.env.WEBCHAT_HOST?.trim() || "127.0.0.1";
-  const port = Number(process.env.WEBCHAT_PORT || 5500);
   const id = sender.id;
   const previous = connections.get(id);
-  if (previous?.tcp) return;
-  if (previous) closeConnection(id, previous);
-  const connection: Connection = { next: 1, pending: new Map() };
-  connections.set(id, connection);
+  if (previous) return previous.ready;
+  const client = startClient((event) => {
+    if (connections.get(id) === client && !sender.isDestroyed()) sender.send("chat:event", event);
+  }, () => {
+    if (connections.get(id) !== client) return;
+    connections.delete(id);
+    if (!sender.isDestroyed()) sender.send("chat:closed");
+  });
+  connections.set(id, client);
   try {
-    const tcp = await connectTcp(host.trim(), port, (payload) => {
-      if (connections.get(id) !== connection) return;
-      let message;
-      try { message = JSON.parse(payload); } catch { return; }
-      if (message?.type === "event" && !sender.isDestroyed()) sender.send("chat:event", message);
-      if (message?.type !== "response") return;
-      const pending = connection.pending.get(message.id);
-      if (!pending) return;
-      connection.pending.delete(message.id);
-      clearTimeout(pending.timer);
-      if (message.ok) pending.resolve(message.data);
-      else pending.reject(new Error(String(message.error?.message ?? "Yêu cầu thất bại.")));
-    }, () => {
-      if (connections.get(id) !== connection) return;
-      closeConnection(id, connection);
-      if (!sender.isDestroyed()) sender.send("chat:closed");
-    });
-    if (connections.get(id) === connection) connection.tcp = tcp;
-    else tcp.close();
+    await client.ready;
   } catch (error) {
-    closeConnection(id, connection);
+    if (connections.get(id) === client) closeConnection(id);
     throw error;
   }
 });
 
-ipcMain.handle("chat:request", ({ sender }, action: string, data: object) => {
-  const connection = connections.get(sender.id);
-  const tcp = connection?.tcp;
-  if (!connection || !tcp) throw new Error("Không thể tiếp tục. Vui lòng đăng nhập lại.");
-  const id = connection.next++;
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      connection.pending.delete(id);
-      reject(new Error("Thao tác mất nhiều thời gian. Vui lòng thử lại."));
-    }, 12000);
-    connection.pending.set(id, { resolve, reject, timer });
-    tcp.send(JSON.stringify({ type: "request", id, action, data })).catch((error) => {
-      clearTimeout(timer);
-      connection.pending.delete(id);
-      reject(error);
-    });
-  });
+/** Chuyển yêu cầu của renderer tới đúng client C của cửa sổ hiện tại. */
+ipcMain.handle("chat:request", async ({ sender }, action: string, data: object) => {
+  const client = connections.get(sender.id);
+  if (!client) throw new Error("Không thể tiếp tục. Vui lòng đăng nhập lại.");
+  await client.ready;
+  return client.request(action, data);
 });
 
+/** Mỗi cửa sổ có một phiên riêng, kể cả khi mở bằng Ctrl+N. */
 function openWindow() {
   const win = new BrowserWindow({
     width: 1280, height: 820, minWidth: 720, minHeight: 570, title: "Trạm",
@@ -127,10 +95,9 @@ function openWindow() {
   });
   win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   win.webContents.on("will-navigate", (event) => event.preventDefault());
-  win.on("closed", () => {
-    const connection = connections.get(id);
-    if (connection) closeConnection(id, connection);
-  });
+  win.webContents.on("did-start-loading", () => closeConnection(id));
+  win.webContents.on("render-process-gone", () => closeConnection(id));
+  win.on("closed", () => closeConnection(id));
   void win.loadFile(join(__dirname, "../../src/desktop/index.html"));
 }
 
