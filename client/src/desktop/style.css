@@ -182,7 +182,7 @@ label { display: grid; gap: 6px; font-weight: 600; }
 #group-menu summary { padding: 10px; }
 .menu-items { position: absolute; right: 0; z-index: 1; display: grid; gap: 6px; background: var(--surface); padding: 8px; border: 1px solid var(--line); border-radius: 10px; }
 .thread { flex: 1; min-height: 0; overflow: auto; padding: 18px 22px; display: flex; flex-direction: column; }
-#older { align-self: center; margin-bottom: 12px; }
+#older, #private-older { align-self: center; margin-bottom: 12px; }
 .empty { margin: auto; padding: 20px 0; text-align: center; }
 .station-drawing { display: block; width: clamp(180px, 25vw, 380px); max-width: 100%; max-height: 35vh; margin: 0 auto 18px; }
 #empty h2 { font-size: clamp(21px, 2.05vw, 34px); letter-spacing: -.04em; }
@@ -200,6 +200,11 @@ dialog { width: min(440px, calc(100vw - 32px)); color: var(--ink); background: v
 dialog::backdrop { background: #191919b0; }
 .dialog-buttons { display: flex; flex-wrap: wrap; justify-content: end; gap: 8px; }
 .inbox { display: grid; gap: 16px; }
+.settings-form { display: grid; gap: 8px; }
+.settings-form h3 { margin: 0; }
+.settings-form button { justify-self: end; }
+.chat-actions { display: flex; flex-wrap: wrap; justify-content: end; }
+#open-friend-requests { align-self: start; }
 .inbox-state { padding: 16px; border: 1px solid var(--line); border-radius: 10px; background: var(--side); }
 .inbox-state p { color: var(--muted); margin-top: 6px; }
 .inbox details button { margin-top: 8px; }

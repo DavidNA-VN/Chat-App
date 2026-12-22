@@ -11,6 +11,7 @@
 <body>
   <header id="app-topbar" class="topbar" hidden>
     <div class="brand"><img class="brand-avatar" src="tram-mark.svg" alt="" width="38" height="38">Trạm</div>
+    <button id="open-profile" type="button">Hồ sơ</button>
     <button id="logout" class="icon-button" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h5m6-5 4-4-4-4m-7 4h11"/></svg>Đăng xuất</button>
   </header>
   <p id="notice" role="status" class="notice" hidden></p>
@@ -52,7 +53,7 @@
       <div class="account"><span id="account-avatar" class="avatar"></span><strong id="account-name"></strong></div>
     </aside>
     <section id="group-conversation" class="conversation" aria-labelledby="chat-title">
-      <header class="chat-header"><div><h1 id="chat-title">Trò chuyện</h1><p id="chat-meta">Chọn một nhóm để bắt đầu</p></div>
+      <header class="chat-header"><div><h1 id="chat-title">Trò chuyện</h1><p id="chat-meta" hidden>Bạn là chủ nhóm</p></div>
         <details id="group-menu" hidden><summary>Quản lý</summary>
           <div class="menu-items">
             <button id="invite">Mời thành viên</button>
@@ -86,16 +87,21 @@
     </section>
     <section id="private-conversation" class="conversation" aria-labelledby="private-title" hidden>
       <header class="chat-header">
-        <div><h1 id="private-title"></h1><p>Trò chuyện riêng</p></div>
-        <button id="stop-chat">Dừng trò chuyện</button>
+        <h1 id="private-title"></h1>
+        <div class="chat-actions">
+          <button id="start-private-session" type="button" hidden>Bắt đầu phiên</button>
+          <button id="remove-friend" type="button" hidden>Hủy kết bạn</button>
+          <button id="stop-chat" type="button">Đóng</button>
+        </div>
       </header>
-      <div class="thread">
-        <div class="empty" id="private-empty"><span class="mark big" aria-hidden="true"></span><h2>Đã mở cuộc trò chuyện</h2><p id="private-unavailable">Tính năng gửi tin nhắn riêng đang được cập nhật.</p></div>
+      <div class="thread" id="private-thread">
+        <button id="private-older" type="button" hidden>Tải tin cũ hơn</button>
+        <div class="empty" id="private-empty"><span class="mark big" aria-hidden="true"></span><h2>Chưa có tin nhắn</h2><p>Gửi tin nhắn đầu tiên để bắt đầu.</p></div>
         <div id="private-messages"></div>
       </div>
-      <div class="composer">
-        <div><textarea id="private-body" rows="1" aria-label="Tin nhắn riêng" placeholder="Nhập tin nhắn…" disabled aria-describedby="private-unavailable"></textarea><button class="primary" type="button" disabled>Gửi</button></div>
-      </div>
+      <form class="composer" id="private-composer">
+        <div><textarea id="private-body" rows="1" aria-label="Tin nhắn riêng" placeholder="Nhập tin nhắn…"></textarea><button class="primary" type="submit">Gửi</button></div>
+      </form>
     </section>
     <aside class="contacts" aria-label="Bạn bè">
       <div class="section-title"><h2>Bạn bè</h2><button id="find-friend" class="icon-button"><span class="plus" aria-hidden="true">+</span><span class="button-label">Thêm bạn</span></button></div>
@@ -104,6 +110,7 @@
         <button id="all-friends" aria-pressed="true">Tất cả</button>
         <button id="online-friends" aria-pressed="false">Trực tuyến</button>
       </div>
+      <button id="open-friend-requests" type="button">Lời mời kết bạn</button>
       <div id="private-chat" class="private-chat" hidden>
         <p id="private-peer" role="status"></p>
         <button id="open-private-chat">Mở trò chuyện</button>
@@ -111,6 +118,41 @@
       <div id="friends"></div>
     </aside>
   </main>
+  <dialog id="profile-dialog" aria-labelledby="profile-title">
+    <div class="inbox">
+      <div class="section-title"><h2 id="profile-title">Hồ sơ</h2><button id="close-profile" type="button">Đóng</button></div>
+      <p>Tên đăng nhập <strong id="profile-username"></strong></p>
+      <form class="settings-form" id="profile-form">
+        <label for="profile-name">Tên hiển thị</label>
+        <input id="profile-name" required maxlength="64">
+        <button class="primary" id="save-profile" type="submit">Lưu tên hiển thị</button>
+      </form>
+      <form class="settings-form" id="password-form">
+        <h3>Đổi mật khẩu</h3>
+        <label for="current-password">Mật khẩu hiện tại</label>
+        <input id="current-password" type="password" autocomplete="current-password" required>
+        <label for="new-password">Mật khẩu mới</label>
+        <input id="new-password" type="password" autocomplete="new-password" required minlength="8">
+        <button class="primary" id="save-password" type="submit">Đổi mật khẩu</button>
+      </form>
+      <p id="profile-feedback" role="status" hidden></p>
+    </div>
+  </dialog>
+  <dialog id="friend-requests-dialog" aria-labelledby="friend-requests-title">
+    <div class="inbox">
+      <div class="section-title"><h2 id="friend-requests-title">Lời mời kết bạn</h2><button id="close-friend-requests" type="button">Đóng</button></div>
+      <div id="friend-requests" class="incoming-invites"></div>
+      <p id="friend-requests-feedback" role="status" hidden></p>
+    </div>
+  </dialog>
+  <dialog id="remove-friend-dialog" aria-labelledby="remove-friend-title">
+    <div class="inbox">
+      <h2 id="remove-friend-title">Hủy kết bạn</h2>
+      <p id="remove-friend-copy"></p>
+      <p id="remove-friend-error" role="alert" hidden></p>
+      <div class="dialog-buttons"><button id="cancel-remove-friend" type="button">Hủy</button><button id="confirm-remove-friend" class="primary" type="button">Hủy kết bạn</button></div>
+    </div>
+  </dialog>
   <dialog id="friend-dialog" aria-labelledby="friend-dialog-title">
     <div class="inbox">
       <div class="section-title"><h2 id="friend-dialog-title">Thêm bạn</h2><button id="close-friend">Đóng</button></div>
