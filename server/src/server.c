@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <locale.h>
 #include <signal.h>
 #include <sodium.h>
 #include <stdio.h>
@@ -336,6 +337,9 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Usage: %s PORT [DATABASE]\n", argv[0]);
         return 1;
     }
+    /* Chỉ đặt bảng ký tự cho việc chuyển chữ hoa/thường, giữ nguyên định dạng số. */
+    if (!setlocale(LC_CTYPE, "C.UTF-8"))
+        setlocale(LC_CTYPE, "");
     if (sodium_init() < 0) {
         fprintf(stderr, "Cannot initialize libsodium\n");
         return 1;

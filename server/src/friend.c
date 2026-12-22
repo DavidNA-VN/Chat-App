@@ -18,11 +18,8 @@ enum friend_result friend_find(sqlite3 *db, const char *username,
     return status == SQLITE_DONE ? FRIEND_USER_NOT_FOUND : FRIEND_ERROR;
 }
 
-/** Tham số ?1 luôn là người thao tác, ?2 là tài khoản còn lại.
- * @return Số dòng thay đổi hoặc -1 nếu SQLite báo lỗi.
- */
-static int change_pair(sqlite3 *db, const char *sql, sqlite3_int64 actor,
-                       sqlite3_int64 peer) {
+/** Gắn hai ID vào câu lệnh và trả kết quả bước đọc hoặc ghi đầu tiên của SQLite. */
+static int step_pair(sqlite3 *db, const char *sql, sqlite3_int64 actor, sqlite3_int64 peer) {
     sqlite3_stmt *stmt = NULL;
     int status = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
     if (status == SQLITE_OK)
@@ -32,7 +29,23 @@ static int change_pair(sqlite3 *db, const char *sql, sqlite3_int64 actor,
     if (status == SQLITE_OK)
         status = sqlite3_step(stmt);
     sqlite3_finalize(stmt);
-    return status == SQLITE_DONE ? sqlite3_changes(db) : -1;
+    return status;
+}
+
+/** Tra một cặp bạn bè theo cùng thứ tự ID mà bảng friendships sử dụng. */
+enum friend_result friend_check(sqlite3 *db, sqlite3_int64 actor, sqlite3_int64 peer) {
+    const char *sql = "SELECT 1 FROM friendships WHERE user_low_id=min(?1,?2) "
+                      "AND user_high_id=max(?1,?2)";
+    int status = step_pair(db, sql, actor, peer);
+    if (status == SQLITE_ROW)
+        return FRIEND_OK;
+    return status == SQLITE_DONE ? FRIEND_NOT_ADDED : FRIEND_ERROR;
+}
+
+/** Trả số dòng thay đổi hoặc -1 nếu SQLite báo lỗi. */
+static int change_pair(sqlite3 *db, const char *sql, sqlite3_int64 actor,
+                       sqlite3_int64 peer) {
+    return step_pair(db, sql, actor, peer) == SQLITE_DONE ? sqlite3_changes(db) : -1;
 }
 
 /** Chỉ mục duy nhất trên cặp ID chặn cả lời mời trùng và lời mời ngược chiều. */

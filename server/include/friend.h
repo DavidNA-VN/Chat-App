@@ -25,6 +25,9 @@ enum friend_result {
 enum friend_result friend_find(sqlite3 *db, const char *username,
                                sqlite3_int64 *user_id);
 
+/** Trả FRIEND_OK nếu còn là bạn, FRIEND_NOT_ADDED nếu không, FRIEND_ERROR khi lỗi DB. */
+enum friend_result friend_check(sqlite3 *db, sqlite3_int64 actor, sqlite3_int64 peer);
+
 /**
  * Cập nhật lời mời hoặc quan hệ bạn bè trong một giao dịch.
  * @param actor ID lấy từ phiên TCP đã xác thực.

@@ -611,7 +611,7 @@ static json_t *find_user(sqlite3 *db, sqlite3_int64 actor, json_t *id, json_t *d
                                           (json_int_t)user_id, "username", name));
 }
 
-/** Tìm theo tên hiển thị và trả cả các tài khoản trùng tên. */
+/** Tìm theo cả hai tên. Ưu tiên username khớp chính xác khi nhiều người trùng tên hiển thị. */
 static json_t *search_users(sqlite3 *db, sqlite3_int64 actor, json_t *id, json_t *data) {
     if (!actor)
         return error_response(id, "NOT_AUTHENTICATED", "Bạn chưa đăng nhập.");
@@ -620,8 +620,9 @@ static json_t *search_users(sqlite3 *db, sqlite3_int64 actor, json_t *id, json_t
         return error_response(id, "INVALID_REQUEST", "Tên tìm kiếm không hợp lệ.");
 
     const char *sql = "SELECT id,username,COALESCE(display_name,username) AS name FROM users "
-                      "WHERE instr(lower(COALESCE(display_name,username)),lower(?1))>0 "
-                      "ORDER BY (name=?1) DESC,name COLLATE NOCASE,username LIMIT 20";
+                      "WHERE instr(lower_name(username),lower_name(?1))>0 "
+                      "OR instr(lower_name(display_name),lower_name(?1))>0 "
+                      "ORDER BY (username=?1) DESC,(name=?1) DESC,name COLLATE NOCASE,username LIMIT 20";
     sqlite3_stmt *stmt = NULL;
     json_t *users = json_array();
     int status = users ? sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) : SQLITE_NOMEM;
@@ -648,8 +649,10 @@ static json_t *search_users(sqlite3 *db, sqlite3_int64 actor, json_t *id, json_t
 }
 
 /** Bên thao tác nhận response, bên còn lại nhận event nếu đang online. */
-static json_t *manage_friend(sqlite3 *db, sqlite3_int64 actor, const char *action,
-                             json_t *id, json_t *data, struct protocol_event *event) {
+static json_t *manage_friend(sqlite3 *db, struct sessions *sessions, int slot,
+                             const char *action, json_t *id, json_t *data,
+                             struct protocol_event *event) {
+    sqlite3_int64 actor = sessions->user_id[slot];
     if (!actor)
         return error_response(id, "NOT_AUTHENTICATED", "Bạn chưa đăng nhập.");
 
@@ -680,6 +683,10 @@ static json_t *manage_friend(sqlite3 *db, sqlite3_int64 actor, const char *actio
         fprintf(stderr, "Cannot log %s: %s\n", action, sqlite3_errmsg(db));
     switch (result) {
     case FRIEND_OK:
+        /* Chỉ dừng phiên với đúng người vừa hủy bạn sau khi SQLite đã commit. */
+        if (operation == FRIEND_REMOVE && sessions->chat_peer[slot] &&
+            sessions->user_id[sessions->chat_peer[slot]] == peer)
+            session_end_chat(sessions, slot);
         event->recipient_id = peer;
         event->friend_action = notification;
         return success_response(id, json_pack("{s:I}", "user_id", (json_int_t)peer));
@@ -745,14 +752,21 @@ static json_t *list_group_invites(sqlite3 *db, sqlite3_int64 user_id, json_t *id
         "next_after_id", status == SQLITE_ROW ? json_integer(last_id) : json_null()));
 }
 
-/** Ghép hai phiên online đang rảnh vào một cuộc trò chuyện. */
-static json_t *start_chat(struct sessions *sessions, int slot, json_t *id, json_t *data) {
+/** Kiểm tra quan hệ bạn bè trước khi tra trạng thái online của đối phương. */
+static json_t *start_chat(sqlite3 *db, struct sessions *sessions, int slot,
+                          json_t *id, json_t *data) {
     if (!sessions->user_id[slot])
         return error_response(id, "NOT_AUTHENTICATED", "Bạn chưa đăng nhập.");
 
     sqlite3_int64 peer_id = read_id(data, "peer_id");
     if (!peer_id || peer_id == sessions->user_id[slot])
         return error_response(id, "INVALID_REQUEST", "peer_id phải là ID của người khác.");
+    enum friend_result result = friend_check(db, sessions->user_id[slot], peer_id);
+    if (result == FRIEND_NOT_ADDED)
+        return error_response(id, "NOT_FRIENDS", "Chỉ có thể mở phiên với bạn bè.");
+    if (result != FRIEND_OK)
+        return error_response(id, "INTERNAL_ERROR", "Không thể kiểm tra quan hệ bạn bè.");
+
     int peer = session_find(sessions, peer_id);
     if (!peer)
         return error_response(id, "PEER_OFFLINE", "Người này hiện không online.");
@@ -806,9 +820,9 @@ static json_t *dispatch(sqlite3 *db, struct sessions *sessions, int slot,
                              strcmp(action, "list_friend_requests") == 0);
     if (strcmp(action, "send_friend_request") == 0 ||
         strcmp(action, "reply_friend_request") == 0 || strcmp(action, "remove_friend") == 0)
-        return manage_friend(db, sessions->user_id[slot], action, id, data, event);
+        return manage_friend(db, sessions, slot, action, id, data, event);
     if (strcmp(action, "start_chat") == 0)
-        return start_chat(sessions, slot, id, data);
+        return start_chat(db, sessions, slot, id, data);
     if (strcmp(action, "stop_chat") == 0) {
         if (!sessions->user_id[slot])
             return error_response(id, "NOT_AUTHENTICATED", "Bạn chưa đăng nhập.");

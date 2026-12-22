@@ -292,6 +292,7 @@ function renderFriends() {
   const container = element("friends");
   container.replaceChildren();
   const online = (friend: Friend) => presence.get(friend.user_id) ?? friend.online;
+  updateChatButtons();
   element("private-chat").hidden = !privatePeer;
   element("private-peer").textContent = privatePeer
     ? incomingChat ? peerName(privatePeer) + " muốn trò chuyện" : "Đang trò chuyện với " + peerName(privatePeer)
@@ -377,7 +378,7 @@ element<HTMLFormElement>("find-friend-form").onsubmit = (event) => {
   const session = account;
   clearFriendResult();
   const version = accountSearchVersion;
-  if (!display_name) return feedback(friendFeedback, "Hãy nhập tên hiển thị.");
+  if (!display_name) return feedback(friendFeedback, "Hãy nhập tên đăng nhập hoặc tên hiển thị.");
   void run(element("submit-friend-search"), friendFeedback, async () => {
     const { users } = await request<{ users: SearchAccount[] }>("search_users", { display_name });
     if (account !== session || !friendDialog.open || version !== accountSearchVersion) return;
@@ -425,6 +426,13 @@ function peerName(id: number) {
   return friends.find((friend) => friend.user_id === id)?.username ?? "người dùng";
 }
 
+/** Chỉ dừng phiên khi đang xem đúng người. Các khung khác chỉ cần đóng. */
+function updateChatButtons() {
+  const inSession = !!viewedPeer && viewedPeer === privatePeer;
+  element("stop-chat").textContent = inSession ? "Dừng trò chuyện" : "Đóng";
+  element("open-private-chat").hidden = inSession;
+}
+
 /** Khung chat riêng hoạt động độc lập với phiên trò chuyện trực tuyến. */
 function showPrivateChat(peer?: number) {
   if (viewedPeer !== peer) privateBody.value = "";
@@ -437,10 +445,9 @@ function showPrivateChat(peer?: number) {
     element("private-title").textContent = peerName(peer);
     unreadPeers.delete(peer);
     renderPrivateMessages(peer);
-    element("stop-chat").textContent = peer === privatePeer ? "Dừng trò chuyện" : "Đóng";
   }
   element("group-conversation").hidden = !!peer;
-  element("open-private-chat").hidden = !!peer && peer === privatePeer;
+  updateChatButtons();
   renderGroups();
 }
 
@@ -657,6 +664,22 @@ element("open-friend-requests").onclick = () => {
 };
 element("close-friend-requests").onclick = () => friendRequestsDialog.close();
 
+/** Dọn đúng người vừa hủy bạn ở cả hai phía, giữ lịch sử và các phiên khác. */
+function removeFriendLocally(peer: number) {
+  friends = friends.filter((friend) => friend.user_id !== peer);
+  presence.delete(peer);
+  unreadPeers.delete(peer);
+  if (privatePeer === peer) {
+    privatePeer = undefined;
+    incomingChat = false;
+  }
+  if (removingFriend?.user_id === peer) {
+    removingFriend = undefined;
+    removeFriendDialog.close();
+  }
+  renderFriends();
+}
+
 element("remove-friend").onclick = () => {
   removingFriend = friends.find((friend) => friend.user_id === viewedPeer);
   if (!removingFriend) return;
@@ -672,9 +695,7 @@ element("confirm-remove-friend").onclick = (event) => {
   void run(event.currentTarget as HTMLButtonElement, element("remove-friend-error"), async () => {
     await request("remove_friend", { friend_id: friend.user_id });
     if (account !== session) return;
-    friends = friends.filter((item) => item.user_id !== friend.user_id);
-    renderFriends();
-    removeFriendDialog.close();
+    removeFriendLocally(friend.user_id);
     feedback(notice, "Đã hủy kết bạn với " + friend.username + ".");
   });
 };
@@ -685,10 +706,9 @@ element("start-private-session").onclick = (event) => {
   if (!peer || !session || privatePeer) return;
   void run(event.currentTarget as HTMLButtonElement, notice, async () => {
     await request("start_chat", { peer_id: peer });
-    if (account !== session) return;
+    if (account !== session || !friends.some(friend => friend.user_id === peer)) return;
     privatePeer = peer;
     incomingChat = false;
-    if (viewedPeer === peer) element("stop-chat").textContent = "Dừng trò chuyện";
     renderFriends();
   });
 };
@@ -767,15 +787,29 @@ function addPrivateMessages(peer: number, messages: ChatMessage[]) {
   privateMessages.set(peer, current);
 }
 
+/** Khi tải thêm, bỏ qua các trang đã nhận đủ qua sự kiện tin nhắn offline. */
 async function loadPrivateHistory(peer: number, before: number | null, version: number) {
-  const data = before ? { peer_id: peer, before_id: before } : { peer_id: peer };
-  const page = await request<{ messages: ChatMessage[]; next_before_id: number | null }>("private_history", data);
-  if (version !== privateViewVersion) return;
+  let cursor = before;
+  for (;;) {
+    const data = { peer_id: peer, before_id: cursor ?? undefined };
+    const page = await request<{ messages: ChatMessage[]; next_before_id: number | null }>("private_history", data);
+    if (version !== privateViewVersion) return;
+
+    const known = privateMessages.get(peer);
+    const hasNew = page.messages.some(message => !known?.has(message.message_id));
+    const next = page.next_before_id;
+    // Chỉ hỏi tiếp khi mốc ID giảm và cả trang đã có trong bộ nhớ.
+    if (cursor && next && next < cursor && !hasNew) {
+      cursor = next;
+      continue;
+    }
+    privateBefore = cursor && next && next >= cursor ? null : next;
+    addPrivateMessages(peer, page.messages);
+    break;
+  }
   const height = privateThread.scrollHeight;
   const top = privateThread.scrollTop;
-  privateBefore = page.next_before_id;
   privateOlder.hidden = !privateBefore;
-  addPrivateMessages(peer, page.messages);
   renderPrivateMessages(peer);
   privateThread.scrollTop = before ? top + privateThread.scrollHeight - height : privateThread.scrollHeight;
 }
@@ -926,13 +960,12 @@ function handleEvent(event: ServerEvent) {
   }
   if (event.action === "chat_started") {
     privatePeer = event.data.peer_id;
-    incomingChat = true;
+    incomingChat = viewedPeer !== privatePeer;
     renderFriends();
   }
   if (event.action === "chat_ended" && privatePeer === event.data.peer_id) {
     privatePeer = undefined;
     incomingChat = false;
-    if (viewedPeer === event.data.peer_id) element("stop-chat").textContent = "Đóng";
     renderFriends();
     const reason = event.data.reason === "stopped" ? " đã dừng trò chuyện."
       : event.data.reason === "logout" ? " đã đăng xuất." : " đã mất kết nối.";
@@ -942,7 +975,14 @@ function handleEvent(event: ServerEvent) {
     void refreshInvites();
   }
   if (event.action === "friend_request") void refreshFriendRequests();
-  if (event.action === "friend_accepted" || event.action === "friend_removed") {
+  if (event.action === "friend_declined")
+    feedback(notice, "Lời mời kết bạn của bạn đã bị từ chối.");
+  if (event.action === "friend_removed") {
+    const name = peerName(event.data.user_id);
+    removeFriendLocally(event.data.user_id);
+    feedback(notice, name + " đã hủy kết bạn với bạn.");
+  }
+  if (event.action === "friend_accepted") {
     const session = account;
     void refreshLists().catch((error) => {
       if (account === session) feedback(notice, errorText(error));
