@@ -57,10 +57,11 @@ enum group_result group_remove_member(sqlite3 *db, sqlite3_int64 user_id,
 /**
  * @brief Rời nhóm và chuyển quyền nếu người rời là chủ nhóm.
  * @param[in] successor_id ID thành viên kế nhiệm, dùng 0 cho thành viên thường.
- * @return GROUP_TRANSFER_REQUIRED nếu chủ nhóm chưa chọn người kế nhiệm hợp lệ.
+ * @param[out] closed Bằng 1 nếu người cuối đã kết thúc nhóm.
+ * @return GROUP_TRANSFER_REQUIRED nếu còn thành viên và người kế nhiệm không hợp lệ.
  */
 enum group_result group_leave(sqlite3 *db, sqlite3_int64 user_id,
-                              sqlite3_int64 group_id, sqlite3_int64 successor_id);
+                              sqlite3_int64 group_id, sqlite3_int64 successor_id, int *closed);
 
 /**
  * @brief Lưu tin và tạo mục chờ giao cho từng thành viên trừ người gửi.

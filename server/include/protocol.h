@@ -27,6 +27,9 @@ struct protocol_event {
     sqlite3_int64 ack_sender_id;
     sqlite3_int64 recipient_id;
     sqlite3_int64 group_invitee_id;
+    sqlite3_int64 changed_group_id;
+    sqlite3_int64 changed_member_id;
+    const char *group_change;
     const char *friend_action;
 };
 

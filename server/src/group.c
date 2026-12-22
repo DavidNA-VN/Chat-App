@@ -58,7 +58,7 @@ enum role { ROLE_ERROR = -1, NO_USER, OUTSIDE, MEMBER, OWNER };
 static enum role group_role(sqlite3 *db, sqlite3_int64 group_id, sqlite3_int64 user_id) {
     const char *sql = "SELECT m.user_id, g.owner_id FROM users u "
                       "LEFT JOIN group_members m ON m.user_id=u.id AND m.group_id=? "
-                      "LEFT JOIN chat_groups g ON g.id=m.group_id WHERE u.id=?";
+                      "LEFT JOIN chat_groups g ON g.id=m.group_id AND g.closed_at IS NULL WHERE u.id=?";
     sqlite3_stmt *stmt = NULL;
     int status = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
     if (status == SQLITE_OK)
@@ -72,7 +72,7 @@ static enum role group_role(sqlite3 *db, sqlite3_int64 group_id, sqlite3_int64 u
     if (status == SQLITE_DONE)
         role = NO_USER;
     if (status == SQLITE_ROW) {
-        if (sqlite3_column_type(stmt, 0) == SQLITE_NULL)
+        if (sqlite3_column_type(stmt, 1) == SQLITE_NULL)
             role = OUTSIDE;
         else
             role = sqlite3_column_int64(stmt, 1) == user_id ? OWNER : MEMBER;
@@ -180,7 +180,8 @@ enum group_result group_remove_member(sqlite3 *db, sqlite3_int64 user_id,
 }
 
 enum group_result group_leave(sqlite3 *db, sqlite3_int64 user_id,
-                              sqlite3_int64 group_id, sqlite3_int64 successor_id) {
+                              sqlite3_int64 group_id, sqlite3_int64 successor_id, int *closed) {
+    *closed = 0;
     if (begin_group(db) != SQLITE_OK)
         return GROUP_ERROR;
     enum role role = group_role(db, group_id, user_id);
@@ -188,6 +189,24 @@ enum group_result group_leave(sqlite3 *db, sqlite3_int64 user_id,
     if (role == ROLE_ERROR)
         result = GROUP_ERROR;
     else if (role == OWNER) {
+        /* Giữ hàng chủ cuối để bảo toàn khóa ngoại và lịch sử của nhóm đã đóng. */
+        const char *archive = "UPDATE chat_groups SET closed_at=CAST(strftime('%s','now') AS INTEGER) "
+                              "WHERE id=?1 AND NOT EXISTS (SELECT 1 FROM group_members "
+                              "WHERE group_id=?1 AND user_id<>?2)";
+        int archived = execute(db, archive, group_id, user_id, 0, NULL);
+        if (archived < 0)
+            return finish_group(db, user_id, "leave_group", GROUP_ERROR);
+        if (archived == 1) {
+            const char *invites = "DELETE FROM group_invites WHERE group_id=?1";
+            const char *pending = "DELETE FROM pending_message_deliveries WHERE message_id IN "
+                                  "(SELECT id FROM messages WHERE group_id=?1)";
+            if (execute(db, invites, group_id, 0, 0, NULL) < 0 ||
+                execute(db, pending, group_id, 0, 0, NULL) < 0)
+                result = GROUP_ERROR;
+            result = finish_group(db, user_id, "leave_group", result);
+            *closed = result == GROUP_OK;
+            return result;
+        }
         const char *sql = "UPDATE chat_groups SET owner_id=?3 WHERE id=?1 AND ?3<>?2 "
                           "AND EXISTS (SELECT 1 FROM group_members "
                           "WHERE group_id=?1 AND user_id=?3)";
@@ -218,7 +237,8 @@ enum group_result group_send_message(sqlite3 *db, sqlite3_int64 user_id,
 
     const char *sql = "INSERT INTO messages(group_id,sender_id,body,created_at) "
                       "SELECT ?1,?2,?4,strftime('%s','now') FROM group_members "
-                      "WHERE group_id=?1 AND user_id=?2";
+                      "WHERE group_id=?1 AND user_id=?2 AND EXISTS "
+                      "(SELECT 1 FROM chat_groups WHERE id=?1 AND closed_at IS NULL)";
     int rows = execute(db, sql, group_id, user_id, 0, body);
     if (rows != 1)
         return finish_group(db, user_id, "group_message",

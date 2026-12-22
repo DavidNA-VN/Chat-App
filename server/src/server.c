@@ -260,10 +260,43 @@ static void disconnect(struct server *server, int slot) {
     *client = (struct client){0};
 }
 
-/**
- * Tách các frame hoàn chỉnh và xếp phản hồi JSON vào hàng đợi gửi.
- * Reader giữ phần còn dở cho lần recv() sau. Trả -1 khi cần đóng kết nối.
- */
+/** Thông báo thay đổi nhóm đã commit cho các phiên liên quan. */
+static void notify_group_change(struct server *server, int actor_slot,
+                                const struct protocol_event *event) {
+    if (strcmp(event->group_change, "closed") == 0) {
+        /* Lời mời đã bị dọn cùng khi đóng nhóm. Chỉ yêu cầu tải lại hộp lời mời. */
+        for (int i = 1; i <= MAX_CLIENTS; i++) {
+            if (i != actor_slot && server->sessions.user_id[i] &&
+                queue_message(&server->clients[i],
+                    "{\"type\":\"event\",\"action\":\"group_invite\",\"data\":{}}") < 0)
+                shutdown(server->sockets[i].fd, SHUT_RDWR);
+        }
+        return;
+    }
+
+    char message[192];
+    snprintf(message, sizeof(message),
+        "{\"type\":\"event\",\"action\":\"group_changed\",\"data\":{"
+        "\"group_id\":%lld,\"change\":\"%s\",\"user_id\":%lld}}",
+        (long long)event->changed_group_id, event->group_change, (long long)event->changed_member_id);
+    const char *sql = "SELECT user_id FROM group_members WHERE group_id=?1 UNION SELECT ?2";
+    sqlite3_stmt *stmt = NULL;
+    int status = sqlite3_prepare_v2(server->db, sql, -1, &stmt, NULL);
+    if (status == SQLITE_OK) status = sqlite3_bind_int64(stmt, 1, event->changed_group_id);
+    if (status == SQLITE_OK) status = sqlite3_bind_int64(stmt, 2, event->changed_member_id);
+    if (status == SQLITE_OK) {
+        while ((status = sqlite3_step(stmt)) == SQLITE_ROW) {
+            int slot = session_find(&server->sessions, sqlite3_column_int64(stmt, 0));
+            if (slot && slot != actor_slot && queue_message(&server->clients[slot], message) < 0)
+                shutdown(server->sockets[slot].fd, SHUT_RDWR);
+        }
+    }
+    if (status != SQLITE_DONE)
+        log_server_event(server->db, 0, "group_notification_error", 0);
+    sqlite3_finalize(stmt);
+}
+
+/** Tách frame hoàn chỉnh, giữ phần nhận dở và xếp phản hồi vào hàng đợi. */
 static int receive_frames(struct server *server, int slot) {
     struct client *client = &server->clients[slot];
     int fd = server->sockets[slot].fd;
@@ -283,8 +316,10 @@ static int receive_frames(struct server *server, int slot) {
         size_t size;
         enum frame_result result = frame_read(&client->reader, &input,
                                                &remaining, &payload, &size);
-        if (result == FRAME_ERROR)
+        if (result == FRAME_ERROR) {
+            log_server_event(server->db, server->sessions.user_id[slot], "frame_error", 0);
             return -1;
+        }
         if (result == FRAME_PENDING)
             break;
         sqlite3_int64 before = server->sessions.user_id[slot];
@@ -300,6 +335,8 @@ static int receive_frames(struct server *server, int slot) {
             notify_delivered(server, before, &event);
         if (event.friend_action)
             notify_friend(server, before, &event);
+        if (event.group_change)
+            notify_group_change(server, slot, &event);
         /* Báo riêng cho người nhận để tải lại danh sách lời mời. */
         int invite_slot = session_find(&server->sessions, event.group_invitee_id);
         if (invite_slot && queue_message(&server->clients[invite_slot],
@@ -402,8 +439,10 @@ int main(int argc, char **argv) {
                         break;
                 if (slot > MAX_CLIENTS || configure_client(fd) < 0)
                     close(fd);
-                else
+                else {
                     sockets[slot] = (struct pollfd){.fd = fd};
+                    log_server_event(server.db, 0, "connect", 1);
+                }
             }
         }
         for (int i = 1; i <= MAX_CLIENTS; i++) {

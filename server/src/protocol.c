@@ -229,7 +229,7 @@ static int find_invitee(sqlite3 *db, const char *username, sqlite3_int64 *user_i
 
 /** Kiểm tra dữ liệu trước khi gọi thao tác thành viên tương ứng. */
 static json_t *manage_group(sqlite3 *db, sqlite3_int64 user_id, const char *action,
-                            json_t *id, json_t *data, sqlite3_int64 *invited_user) {
+                            json_t *id, json_t *data, struct protocol_event *event) {
     if (!user_id)
         return error_response(id, "NOT_AUTHENTICATED", "Bạn chưa đăng nhập.");
 
@@ -250,28 +250,46 @@ static json_t *manage_group(sqlite3 *db, sqlite3_int64 user_id, const char *acti
         }
         enum group_result result = group_invite(db, user_id, group_id, invitee_id);
         if (result == GROUP_OK)
-            *invited_user = invitee_id;
+            event->group_invitee_id = invitee_id;
         return group_response(id, result);
     }
     if (strcmp(action, "reply_group_invite") == 0) {
         json_t *accept = json_object_get(data, "accept");
         if (!json_is_boolean(accept))
             return error_response(id, "INVALID_REQUEST", "accept phải là true hoặc false.");
-        return group_response(id, group_reply_invite(db, user_id, group_id,
-                                                     json_is_true(accept)));
+        enum group_result result = group_reply_invite(db, user_id, group_id, json_is_true(accept));
+        if (result == GROUP_OK && json_is_true(accept)) {
+            event->changed_group_id = group_id;
+            event->changed_member_id = user_id;
+            event->group_change = "joined";
+        }
+        return group_response(id, result);
     }
     if (strcmp(action, "remove_member") == 0) {
         sqlite3_int64 member_id = read_id(data, "member_id");
         if (!member_id)
             return error_response(id, "INVALID_REQUEST", "member_id phải là ID hợp lệ.");
-        return group_response(id, group_remove_member(db, user_id, group_id, member_id));
+        enum group_result result = group_remove_member(db, user_id, group_id, member_id);
+        if (result == GROUP_OK) {
+            event->changed_group_id = group_id;
+            event->changed_member_id = member_id;
+            event->group_change = "removed";
+        }
+        return group_response(id, result);
     }
 
     /* Thành viên thường có thể bỏ qua người kế nhiệm khi rời nhóm. */
     sqlite3_int64 successor_id = read_id(data, "successor_id");
     if (json_object_get(data, "successor_id") && !successor_id)
         return error_response(id, "INVALID_REQUEST", "successor_id phải là ID hợp lệ.");
-    return group_response(id, group_leave(db, user_id, group_id, successor_id));
+    int closed;
+    enum group_result result = group_leave(db, user_id, group_id, successor_id, &closed);
+    if (result == GROUP_OK) {
+        event->changed_group_id = group_id;
+        event->changed_member_id = user_id;
+        event->group_change = closed ? "closed" : "left";
+    }
+    return group_response(id, result);
 }
 
 /**
@@ -367,7 +385,7 @@ static json_t *list_groups(sqlite3 *db, sqlite3_int64 user_id, json_t *id, json_
 
     const char *sql = "SELECT g.id, g.name, g.owner_id FROM group_members m "
                       "JOIN chat_groups g ON g.id=m.group_id "
-                      "WHERE m.user_id=?1 AND g.id>?2 ORDER BY g.id LIMIT 101";
+                      "WHERE m.user_id=?1 AND g.id>?2 AND g.closed_at IS NULL ORDER BY g.id LIMIT 101";
     sqlite3_stmt *stmt = NULL;
     json_t *groups = json_array();
     int status = groups ? sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) : SQLITE_NOMEM;
@@ -413,7 +431,8 @@ static json_t *list_group_members(sqlite3 *db, sqlite3_int64 actor, json_t *id, 
                       "FROM group_members a JOIN chat_groups g ON g.id=a.group_id "
                       "LEFT JOIN group_members m ON m.group_id=g.id AND m.user_id>?3 "
                       "LEFT JOIN users u ON u.id=m.user_id "
-                      "WHERE a.group_id=?1 AND a.user_id=?2 ORDER BY m.user_id LIMIT 51";
+                      "WHERE a.group_id=?1 AND a.user_id=?2 AND g.closed_at IS NULL "
+                      "ORDER BY m.user_id LIMIT 51";
     sqlite3_stmt *stmt = NULL;
     json_t *members = json_array();
     int status = members ? sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) : SQLITE_NOMEM;
@@ -538,6 +557,7 @@ static json_t *message_history(sqlite3 *db, sqlite3_int64 user_id, json_t *id,
 
     const char *sql = group
         ? "SELECT t.id,t.sender_id,t.body,t.created_at FROM group_members m "
+          "JOIN chat_groups g ON g.id=m.group_id AND g.closed_at IS NULL "
           "LEFT JOIN messages t ON t.group_id=m.group_id AND t.id>m.history_after_id "
           "AND (?3=0 OR t.id<?3) WHERE m.group_id=?1 AND m.user_id=?2 "
           "ORDER BY t.id DESC LIMIT 3"
@@ -848,8 +868,7 @@ static json_t *dispatch(sqlite3 *db, struct sessions *sessions, int slot,
         return send_group_message(db, sessions->user_id[slot], id, data, &event->message_id);
     if (strcmp(action, "invite_member") == 0 || strcmp(action, "reply_group_invite") == 0 ||
         strcmp(action, "remove_member") == 0 || strcmp(action, "leave_group") == 0)
-        return manage_group(db, sessions->user_id[slot], action, id, data,
-                            &event->group_invitee_id);
+        return manage_group(db, sessions->user_id[slot], action, id, data, event);
     if (strcmp(action, "ping") == 0)
         return success_response(id, json_pack("{s:b}", "pong", 1));
 
@@ -867,6 +886,11 @@ char *protocol_handle(sqlite3 *db, struct sessions *sessions, int slot,
     json_decref(request);
     if (!response)
         return NULL;
+    const char *code = json_string_value(json_object_get(json_object_get(response, "error"), "code"));
+    if (code && strcmp(code, "INVALID_JSON") == 0)
+        log_server_event(db, sessions->user_id[slot], "invalid_json", 0);
+    else if (code && strcmp(code, "UNKNOWN_ACTION") == 0)
+        log_server_event(db, sessions->user_id[slot], "unknown_action", 0);
     char *text = json_dumps(response, JSON_COMPACT);
     json_decref(response);
     return text;

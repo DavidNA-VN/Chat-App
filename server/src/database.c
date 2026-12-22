@@ -34,6 +34,10 @@ sqlite3 *database_open(const char *path) {
     if (status == SQLITE_OK)
         status = sqlite3_exec(db, "SELECT id, username, password_hash, display_name, created_at FROM users LIMIT 0",
                               NULL, NULL, NULL);
+    if (status == SQLITE_OK)
+        status = sqlite3_exec(db, "SELECT closed_at FROM chat_groups LIMIT 0", NULL, NULL, NULL);
+    if (status == SQLITE_OK)
+        status = sqlite3_exec(db, "SELECT level FROM activity_logs LIMIT 0", NULL, NULL, NULL);
     if (status != SQLITE_OK) {
         fprintf(stderr, "Database %s: %s\n", path, sqlite3_errmsg(db));
         sqlite3_close(db);

@@ -12,5 +12,6 @@
  * @return 0 khi ghi được log, -1 nếu có lỗi.
  */
 int log_activity(sqlite3 *db, sqlite3_int64 actor_id, const char *action, int success);
+void log_server_event(sqlite3 *db, sqlite3_int64 actor_id, const char *action, int success);
 
 #endif
