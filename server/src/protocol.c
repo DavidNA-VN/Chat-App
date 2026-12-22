@@ -88,6 +88,73 @@ static json_t *logout_user(struct sessions *sessions, int slot, json_t *id) {
     return success_response(id, json_object());
 }
 
+/** Chỉ đọc dữ liệu hồ sơ của phiên. Tài khoản chưa đặt tên dùng username. */
+static json_t *get_profile(sqlite3 *db, sqlite3_int64 actor, json_t *id) {
+    const char *sql = "SELECT username, COALESCE(display_name, username), created_at "
+                      "FROM users WHERE id=?";
+    sqlite3_stmt *stmt = NULL;
+    int status = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
+    if (status == SQLITE_OK)
+        status = sqlite3_bind_int64(stmt, 1, actor);
+    if (status == SQLITE_OK)
+        status = sqlite3_step(stmt);
+
+    json_t *profile = NULL;
+    if (status == SQLITE_ROW)
+        profile = json_pack("{s:I,s:s,s:s,s:I}", "user_id", (json_int_t)actor,
+                            "username", (const char *)sqlite3_column_text(stmt, 0),
+                            "display_name", (const char *)sqlite3_column_text(stmt, 1),
+                            "created_at", (json_int_t)sqlite3_column_int64(stmt, 2));
+    sqlite3_finalize(stmt);
+    if (!profile)
+        return error_response(id, "INTERNAL_ERROR", "Không thể tải hồ sơ.");
+    return success_response(id, profile);
+}
+
+/** Chỉ nhận các trường được phép sửa. Log ghi tên thao tác và kết quả. */
+static json_t *manage_account(sqlite3 *db, sqlite3_int64 actor, const char *action,
+                              json_t *id, json_t *data) {
+    if (!actor)
+        return error_response(id, "NOT_AUTHENTICATED", "Bạn chưa đăng nhập.");
+
+    if (strcmp(action, "get_profile") == 0) {
+        if (json_object_size(data) != 0)
+            return error_response(id, "INVALID_REQUEST", "get_profile yêu cầu data rỗng.");
+        return get_profile(db, actor, id);
+    }
+
+    enum account_result result;
+    const char *name = NULL;
+    if (strcmp(action, "update_profile") == 0) {
+        if (json_unpack(data, "{s:s!}", "display_name", &name) < 0)
+            return error_response(id, "INVALID_REQUEST", "Chỉ được cập nhật display_name.");
+        result = auth_update_profile(db, actor, name);
+    } else {
+        const char *current, *replacement;
+        if (json_unpack(data, "{s:s,s:s!}", "current_password", &current,
+                        "new_password", &replacement) < 0)
+            return error_response(id, "INVALID_REQUEST", "Cần mật khẩu hiện tại và mật khẩu mới.");
+        result = auth_change_password(db, actor, current, replacement);
+    }
+
+    if (log_activity(db, actor, action, result == ACCOUNT_OK) < 0)
+        fprintf(stderr, "Cannot log %s: %s\n", action, sqlite3_errmsg(db));
+    switch (result) {
+    case ACCOUNT_OK:
+        return success_response(id, name ? json_pack("{s:s}", "display_name", name)
+                                         : json_object());
+    case ACCOUNT_INVALID_NAME:
+        return error_response(id, "INVALID_DISPLAY_NAME",
+                              "Tên hiển thị cần 1–64 ký tự, không có khoảng trắng ở hai đầu.");
+    case ACCOUNT_WRONG_PASSWORD:
+        return error_response(id, "INVALID_CREDENTIALS", "Mật khẩu hiện tại không đúng.");
+    case ACCOUNT_INVALID_PASSWORD:
+        return error_response(id, "INVALID_PASSWORD", "Mật khẩu mới cần từ 8 đến 128 byte.");
+    default:
+        return error_response(id, "INTERNAL_ERROR", "Không thể cập nhật tài khoản.");
+    }
+}
+
 /** Tạo nhóm cho tài khoản đã đăng nhập trên socket gửi yêu cầu. */
 static json_t *create_group(sqlite3 *db, sqlite3_int64 user_id, json_t *id,
                             json_t *data) {
@@ -457,6 +524,9 @@ static json_t *dispatch(sqlite3 *db, struct sessions *sessions, int slot,
     }
     if (strcmp(action, "register") == 0)
         return register_user(db, id, data);
+    if (strcmp(action, "get_profile") == 0 || strcmp(action, "update_profile") == 0 ||
+        strcmp(action, "change_password") == 0)
+        return manage_account(db, sessions->user_id[slot], action, id, data);
     if (strcmp(action, "find_user") == 0)
         return find_user(db, sessions->user_id[slot], id, data);
     if (strcmp(action, "list_friends") == 0 || strcmp(action, "list_friend_requests") == 0)

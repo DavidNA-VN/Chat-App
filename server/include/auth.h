@@ -27,4 +27,20 @@ enum login_result { LOGIN_OK, LOGIN_INVALID, LOGIN_ERROR };
 enum login_result auth_login(sqlite3 *db, const char *username,
                              const char *password, sqlite3_int64 *user_id);
 
+enum account_result {
+    ACCOUNT_OK,
+    ACCOUNT_INVALID_NAME,
+    ACCOUNT_WRONG_PASSWORD,
+    ACCOUNT_INVALID_PASSWORD,
+    ACCOUNT_ERROR
+};
+
+/** Cập nhật tên hiển thị của tài khoản đang đăng nhập. */
+enum account_result auth_update_profile(sqlite3 *db, sqlite3_int64 user_id,
+                                        const char *display_name);
+
+/** Xác minh mật khẩu hiện tại trước khi thay chuỗi băm của tài khoản trong phiên. */
+enum account_result auth_change_password(sqlite3 *db, sqlite3_int64 user_id,
+                                         const char *current, const char *replacement);
+
 #endif

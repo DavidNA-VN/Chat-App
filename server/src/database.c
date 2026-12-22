@@ -8,7 +8,7 @@ sqlite3 *database_open(const char *path) {
     if (status == SQLITE_OK)
         status = sqlite3_exec(db, "PRAGMA foreign_keys = ON", NULL, NULL, NULL);
     if (status == SQLITE_OK)
-        status = sqlite3_exec(db, "SELECT id, username, password_hash FROM users LIMIT 0",
+        status = sqlite3_exec(db, "SELECT id, username, password_hash, display_name, created_at FROM users LIMIT 0",
                               NULL, NULL, NULL);
     if (status != SQLITE_OK) {
         fprintf(stderr, "Database %s: %s\n", path, sqlite3_errmsg(db));
