@@ -21,7 +21,7 @@ int session_end_chat(struct sessions *sessions, int slot);
 
 /** Dữ liệu để vòng lặp socket phát sự kiện sau khi nghiệp vụ đã commit. */
 struct protocol_event {
-    sqlite3_int64 group_message_id;
+    sqlite3_int64 message_id;
     sqlite3_int64 recipient_id;
     sqlite3_int64 group_invitee_id;
     const char *friend_action;

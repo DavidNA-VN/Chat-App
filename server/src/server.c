@@ -131,14 +131,14 @@ static void notify_presence(struct server *server, sqlite3_int64 user_id, int on
 }
 
 /**
- * @brief Xếp tin nhóm đã lưu vào hàng đợi socket của các người nhận online.
+ * @brief Xếp tin riêng hoặc tin nhóm đã lưu vào hàng đợi socket của các người nhận online.
  * @param[in,out] server Kết nối SQLite, phiên đăng nhập và các bộ đệm gửi.
  * @param[in] message_id ID tin đã commit cùng danh sách người nhận.
  */
-static void notify_group_message(struct server *server, sqlite3_int64 message_id) {
-    const char *sql = "SELECT p.user_id, m.group_id, m.sender_id, m.body, m.created_at "
+static void notify_message(struct server *server, sqlite3_int64 message_id) {
+    const char *sql = "SELECT p.user_id, m.group_id, m.sender_id, m.body, m.created_at, m.recipient_id "
                       "FROM pending_message_deliveries p JOIN messages m ON m.id=p.message_id "
-                      "WHERE p.message_id=?";
+                      "WHERE p.message_id=? AND (m.group_id IS NOT NULL OR m.recipient_id=p.user_id)";
     sqlite3_stmt *stmt = NULL;
     char *event = NULL;
     int status = sqlite3_prepare_v2(server->db, sql, -1, &stmt, NULL);
@@ -150,17 +150,19 @@ static void notify_group_message(struct server *server, sqlite3_int64 message_id
             if (!slot)
                 continue;
             if (!event) {
+                int group = sqlite3_column_type(stmt, 1) != SQLITE_NULL;
                 json_t *message = json_pack("{s:s,s:s,s:{s:I,s:I,s:I,s:s,s:I}}",
-                    "type", "event", "action", "group_message", "data",
+                    "type", "event", "action", group ? "group_message" : "private_message", "data",
                     "message_id", (json_int_t)message_id,
-                    "group_id", (json_int_t)sqlite3_column_int64(stmt, 1),
+                    group ? "group_id" : "recipient_id",
+                    (json_int_t)sqlite3_column_int64(stmt, group ? 1 : 5),
                     "sender_id", (json_int_t)sqlite3_column_int64(stmt, 2),
                     "body", (const char *)sqlite3_column_text(stmt, 3),
                     "created_at", (json_int_t)sqlite3_column_int64(stmt, 4));
                 event = message ? json_dumps(message, JSON_COMPACT) : NULL;
                 json_decref(message);
                 if (!event) {
-                    fprintf(stderr, "Cannot encode group message event.\n");
+                    fprintf(stderr, "Cannot encode message event.\n");
                     break;
                 }
             }
@@ -169,7 +171,7 @@ static void notify_group_message(struct server *server, sqlite3_int64 message_id
         }
     }
     if (status != SQLITE_DONE && status != SQLITE_ROW)
-        fprintf(stderr, "Cannot notify group: %s\n", sqlite3_errmsg(server->db));
+        fprintf(stderr, "Cannot notify recipients: %s\n", sqlite3_errmsg(server->db));
     free(event);
     sqlite3_finalize(stmt);
 }
@@ -245,8 +247,8 @@ static int receive_frames(struct server *server, int slot) {
                                          payload, size, &event);
         sodium_memzero(payload, size);
         free(payload);
-        if (event.group_message_id)
-            notify_group_message(server, event.group_message_id);
+        if (event.message_id)
+            notify_message(server, event.message_id);
         if (event.friend_action)
             notify_friend(server, before, &event);
         /* Báo riêng cho người nhận để tải lại danh sách lời mời. */

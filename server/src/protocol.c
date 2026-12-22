@@ -1,6 +1,7 @@
 #include "protocol.h"
 #include "auth.h"
 #include "group.h"
+#include "private_message.h"
 #include "friend.h"
 #include "logger.h"
 #include <jansson.h>
@@ -397,32 +398,68 @@ static json_t *list_groups(sqlite3 *db, sqlite3_int64 user_id, json_t *id, json_
         "next_after_id", status == SQLITE_ROW ? json_integer(last_id) : json_null()));
 }
 
-/** Trả tối đa hai tin sau mốc tham gia, theo ID giảm dần. */
-static json_t *group_history(sqlite3 *db, sqlite3_int64 user_id, json_t *id, json_t *data) {
+/** Chỉ dùng danh tính từ socket. Người gửi nhận ID và thời gian để hiển thị tin. */
+static json_t *send_private_message(sqlite3 *db, sqlite3_int64 user_id, json_t *id,
+                                    json_t *data, sqlite3_int64 *message_id) {
+    if (!user_id)
+        return error_response(id, "NOT_AUTHENTICATED", "Bạn chưa đăng nhập.");
+    sqlite3_int64 recipient = read_id(data, "recipient_id");
+    if (!recipient || recipient == user_id)
+        return error_response(id, "INVALID_REQUEST", "Cần ID của người nhận khác bạn.");
+
+    const char *body = json_string_value(json_object_get(data, "body"));
+    sqlite3_int64 created_at;
+    enum private_result result = private_send(db, user_id, recipient, body, message_id, &created_at);
+    if (log_activity(db, user_id, "private_message", result == PRIVATE_OK) < 0)
+        fprintf(stderr, "Cannot log private message: %s\n", sqlite3_errmsg(db));
+    if (result == PRIVATE_INVALID_MESSAGE)
+        return error_response(id, "INVALID_MESSAGE", "Tin nhắn không được trống hoặc vượt 4096 byte.");
+    if (result == PRIVATE_NOT_FRIENDS)
+        return error_response(id, "NOT_FRIENDS", "Chỉ có thể nhắn tin cho bạn bè.");
+    if (result != PRIVATE_OK)
+        return error_response(id, "INTERNAL_ERROR", "Không thể lưu tin nhắn.");
+    return success_response(id, json_pack("{s:I,s:I}", "message_id", (json_int_t)*message_id,
+                                          "created_at", (json_int_t)created_at));
+}
+
+/**
+ * Đọc hai tin mới nhất trước before_id và dùng dòng thứ ba để báo còn trang.
+ * Hai tin 4096 byte vẫn vừa frame 64 KiB kể cả khi JSON phải escape từng byte.
+ * Tin riêng luôn gắn với người đang đăng nhập, kể cả sau khi hủy kết bạn.
+ */
+static json_t *message_history(sqlite3 *db, sqlite3_int64 user_id, json_t *id,
+                               json_t *data, int group) {
     if (!user_id)
         return error_response(id, "NOT_AUTHENTICATED", "Bạn chưa đăng nhập.");
 
-    sqlite3_int64 group_id = read_id(data, "group_id");
+    sqlite3_int64 target = read_id(data, group ? "group_id" : "peer_id");
     sqlite3_int64 before_id = read_id(data, "before_id");
-    if (!group_id || (json_object_get(data, "before_id") && !before_id))
-        return error_response(id, "INVALID_REQUEST", "group_id hoặc before_id không hợp lệ.");
+    if (!target || (!group && target == user_id) || (json_object_get(data, "before_id") && !before_id))
+        return error_response(id, "INVALID_REQUEST", "ID cuộc trò chuyện hoặc before_id không hợp lệ.");
 
-    const char *sql = "SELECT t.id,t.sender_id,t.body,t.created_at FROM group_members m "
-                      "LEFT JOIN messages t ON t.group_id=m.group_id AND t.id>m.history_after_id "
-                      "AND (?3=0 OR t.id<?3) WHERE m.group_id=?1 AND m.user_id=?2 "
-                      "ORDER BY t.id DESC LIMIT 3";
+    const char *sql = group
+        ? "SELECT t.id,t.sender_id,t.body,t.created_at FROM group_members m "
+          "LEFT JOIN messages t ON t.group_id=m.group_id AND t.id>m.history_after_id "
+          "AND (?3=0 OR t.id<?3) WHERE m.group_id=?1 AND m.user_id=?2 "
+          "ORDER BY t.id DESC LIMIT 3"
+        : "SELECT id,sender_id,body,created_at FROM messages "
+          "WHERE sender_id=?2 AND recipient_id=?1 AND id<?3 UNION ALL "
+          "SELECT id,sender_id,body,created_at FROM messages "
+          "WHERE sender_id=?1 AND recipient_id=?2 AND id<?3 ORDER BY id DESC LIMIT 3";
+    if (!group && !before_id)
+        before_id = INT64_MAX;
     sqlite3_stmt *stmt = NULL;
     json_t *messages = json_array();
     int status = messages ? sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) : SQLITE_NOMEM;
     if (status == SQLITE_OK)
-        status = sqlite3_bind_int64(stmt, 1, group_id);
+        status = sqlite3_bind_int64(stmt, 1, target);
     if (status == SQLITE_OK)
         status = sqlite3_bind_int64(stmt, 2, user_id);
     if (status == SQLITE_OK)
         status = sqlite3_bind_int64(stmt, 3, before_id);
     if (status == SQLITE_OK)
         status = sqlite3_step(stmt);
-    if (status == SQLITE_DONE) {
+    if (group && status == SQLITE_DONE) {
         sqlite3_finalize(stmt);
         json_decref(messages);
         return group_response(id, GROUP_NOT_MEMBER);
@@ -451,7 +488,7 @@ static json_t *group_history(sqlite3 *db, sqlite3_int64 user_id, json_t *id, jso
     sqlite3_finalize(stmt);
     if (status != SQLITE_DONE && status != SQLITE_ROW) {
         json_decref(messages);
-        return error_response(id, "INTERNAL_ERROR", "Không thể lấy lịch sử nhóm.");
+        return error_response(id, "INTERNAL_ERROR", "Không thể lấy lịch sử tin nhắn.");
     }
     return success_response(id, json_pack("{s:o,s:o}", "messages", messages,
         "next_before_id", status == SQLITE_ROW ? json_integer(last_id) : json_null()));
@@ -646,12 +683,14 @@ static json_t *dispatch(sqlite3 *db, struct sessions *sessions, int slot,
         return list_groups(db, sessions->user_id[slot], id, data);
     if (strcmp(action, "list_group_invites") == 0)
         return list_group_invites(db, sessions->user_id[slot], id, data);
-    if (strcmp(action, "group_history") == 0)
-        return group_history(db, sessions->user_id[slot], id, data);
+    if (strcmp(action, "group_history") == 0 || strcmp(action, "private_history") == 0)
+        return message_history(db, sessions->user_id[slot], id, data, strcmp(action, "group_history") == 0);
+    if (strcmp(action, "send_private_message") == 0)
+        return send_private_message(db, sessions->user_id[slot], id, data, &event->message_id);
     if (strcmp(action, "create_group") == 0)
         return create_group(db, sessions->user_id[slot], id, data);
     if (strcmp(action, "send_group_message") == 0)
-        return send_group_message(db, sessions->user_id[slot], id, data, &event->group_message_id);
+        return send_group_message(db, sessions->user_id[slot], id, data, &event->message_id);
     if (strcmp(action, "invite_member") == 0 || strcmp(action, "reply_group_invite") == 0 ||
         strcmp(action, "remove_member") == 0 || strcmp(action, "leave_group") == 0)
         return manage_group(db, sessions->user_id[slot], action, id, data,
