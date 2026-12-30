@@ -1,3 +1,10 @@
+/**
+ * @file protocol.c
+ * @brief Xử lý yêu cầu JSON và tạo phản hồi cho client.
+ *
+ * Lấy danh tính từ phiên của socket, kiểm tra dữ liệu rồi gọi hàm nghiệp vụ.
+ * Các hàm trả json_t * chuyển quyền sở hữu phản hồi cho bên gọi.
+ */
 #include "protocol.h"
 #include "auth.h"
 #include "group.h"
@@ -8,20 +15,40 @@
 #include <stdio.h>
 #include <string.h>
 
-/** Trả lại id hợp lệ để client ghép lỗi với yêu cầu tương ứng. */
+/**
+ * @brief Tạo phản hồi lỗi để client ghép với yêu cầu tương ứng.
+ * @param[in] id ID yêu cầu hoặc JSON null khi không xác định được ID.
+ * @param[in] code Mã lỗi để client xử lý.
+ * @param[in] message Thông báo lỗi gửi cho client.
+ * @return Đối tượng JSON có ok bằng false hoặc NULL nếu tạo thất bại.
+ * @note Giữ tham chiếu riêng tới id. Khi chưa xác định được ID yêu cầu, dùng JSON null.
+ */
 static json_t *error_response(json_t *id, const char *code, const char *message) {
     return json_pack("{s:s,s:O,s:b,s:{s:s,s:s}}",
                      "type", "response", "id", id, "ok", 0,
                      "error", "code", code, "message", message);
 }
 
-/** Đóng gói dữ liệu thành công và nhận quyền sở hữu data. */
+/**
+ * @brief Đóng gói dữ liệu trả về cho yêu cầu thành công.
+ * @param[in] id ID yêu cầu để ghép phản hồi.
+ * @param[in] data Dữ liệu JSON chuyển quyền sở hữu cho phản hồi.
+ * @return Đối tượng JSON có ok bằng true hoặc NULL nếu tạo thất bại.
+ * @note json_pack() nhận quyền sở hữu data theo định dạng o.
+ */
 static json_t *success_response(json_t *id, json_t *data) {
     return json_pack("{s:s,s:O,s:b,s:o}", "type", "response",
                      "id", id, "ok", 1, "data", data);
 }
 
-/** Chỉ trả định danh và tên tài khoản khi đăng ký thành công. */
+/**
+ * @brief Đọc tên đăng nhập và mật khẩu, gọi auth_register() rồi ghi log.
+ * @param[in] db Kết nối SQLite đang mở.
+ * @param[in] id ID yêu cầu để ghép phản hồi.
+ * @param[in] data Chứa username và password.
+ * @return Phản hồi chứa ID và username hoặc lỗi đăng ký.
+ * @note Mật khẩu chỉ được dùng để xác thực đầu vào và tạo chuỗi băm.
+ */
 static json_t *register_user(sqlite3 *db, json_t *id, json_t *data) {
     const char *username = json_string_value(json_object_get(data, "username"));
     const char *password = json_string_value(json_object_get(data, "password"));
@@ -46,6 +73,12 @@ static json_t *register_user(sqlite3 *db, json_t *id, json_t *data) {
     }
 }
 
+/**
+ * @brief Tìm slot đang giữ phiên đăng nhập của tài khoản.
+ * @param[in] sessions Bảng phiên theo slot socket.
+ * @param[in] user_id ID tài khoản cần tra trạng thái.
+ * @return Chỉ số slot từ 1 đến MAX_CLIENTS hoặc 0 khi không có phiên.
+ */
 int session_find(const struct sessions *sessions, sqlite3_int64 user_id) {
     if (user_id != 0) {
         for (int i = 1; i <= MAX_CLIENTS; i++)
@@ -55,6 +88,13 @@ int session_find(const struct sessions *sessions, sqlite3_int64 user_id) {
     return 0;
 }
 
+/**
+ * @brief Tháo liên kết trò chuyện ở cả hai slot.
+ * @param[in,out] sessions Bảng phiên theo slot socket.
+ * @param[in] slot Chỉ số kết nối trong bảng phiên, từ 1 đến MAX_CLIENTS.
+ * @return Slot đối phương trước khi tháo liên kết hoặc 0 nếu chưa có phiên chat.
+ * @note Bên gọi dùng slot trả về để thông báo kết thúc phiên. Phiên đăng nhập vẫn còn.
+ */
 int session_end_chat(struct sessions *sessions, int slot) {
     int peer = sessions->chat_peer[slot];
     sessions->chat_peer[slot] = 0;
@@ -63,7 +103,16 @@ int session_end_chat(struct sessions *sessions, int slot) {
     return peer;
 }
 
-/** Xác minh trước khi kiểm tra phiên trùng để tránh tiết lộ trạng thái tài khoản. */
+/**
+ * @brief Xác minh tài khoản rồi gắn ID người dùng vào socket.
+ * @param[in] db Kết nối SQLite đang mở.
+ * @param[in,out] sessions Bảng phiên theo slot socket.
+ * @param[in] slot Chỉ số kết nối trong bảng phiên, từ 1 đến MAX_CLIENTS.
+ * @param[in] id ID yêu cầu để ghép phản hồi.
+ * @param[in] data Chứa username và password.
+ * @return Phản hồi chứa user_id và username hoặc lỗi đăng nhập.
+ * @note Kiểm tra mật khẩu trước khi báo tài khoản đang online. Đặt lại last_queued để giao tin còn chờ.
+ */
 static json_t *login_user(sqlite3 *db, struct sessions *sessions, int slot,
                           json_t *id, json_t *data) {
     if (sessions->user_id[slot])
@@ -89,7 +138,14 @@ static json_t *login_user(sqlite3 *db, struct sessions *sessions, int slot,
                             (json_int_t)user_id, "username", username));
 }
 
-/** Thu hồi phiên trên đúng socket gửi lệnh và giữ kết nối để đăng nhập lại. */
+/**
+ * @brief Thu hồi phiên đăng nhập trên socket gửi yêu cầu.
+ * @param[in,out] sessions Bảng phiên theo slot socket.
+ * @param[in] slot Chỉ số kết nối trong bảng phiên, từ 1 đến MAX_CLIENTS.
+ * @param[in] id ID yêu cầu để ghép phản hồi.
+ * @return Phản hồi thành công hoặc lỗi khi chưa đăng nhập.
+ * @note Vòng lặp server so sánh trạng thái trước và sau để kết thúc chat và báo offline.
+ */
 static json_t *logout_user(struct sessions *sessions, int slot, json_t *id) {
     if (!sessions->user_id[slot])
         return error_response(id, "NOT_AUTHENTICATED", "Bạn chưa đăng nhập.");
@@ -98,7 +154,14 @@ static json_t *logout_user(struct sessions *sessions, int slot, json_t *id) {
     return success_response(id, json_object());
 }
 
-/** Chỉ đọc dữ liệu hồ sơ của phiên. Tài khoản chưa đặt tên dùng username. */
+/**
+ * @brief Đọc hồ sơ của tài khoản trong phiên hiện tại.
+ * @param[in] db Kết nối SQLite đang mở.
+ * @param[in] actor ID tài khoản thực hiện yêu cầu.
+ * @param[in] id ID yêu cầu để ghép phản hồi.
+ * @return Phản hồi chứa ID, tên đăng nhập, tên hiển thị và thời điểm tạo hoặc lỗi truy vấn.
+ * @note Nếu chưa đặt tên hiển thị, dùng username.
+ */
 static json_t *get_profile(sqlite3 *db, sqlite3_int64 actor, json_t *id) {
     const char *sql = "SELECT username, COALESCE(display_name, username), created_at "
                       "FROM users WHERE id=?";
@@ -121,7 +184,16 @@ static json_t *get_profile(sqlite3 *db, sqlite3_int64 actor, json_t *id) {
     return success_response(id, profile);
 }
 
-/** Chỉ nhận các trường được phép sửa. Log ghi tên thao tác và kết quả. */
+/**
+ * @brief Kiểm tra phiên và điều phối yêu cầu xem hồ sơ, đổi tên hoặc đổi mật khẩu.
+ * @param[in] db Kết nối SQLite đang mở.
+ * @param[in] actor ID tài khoản thực hiện yêu cầu.
+ * @param[in] action Tên lệnh đã được dispatch() chọn.
+ * @param[in] id ID yêu cầu để ghép phản hồi.
+ * @param[in] data Đối tượng data trong yêu cầu JSON.
+ * @return Phản hồi theo thao tác hoặc lỗi xác thực, dữ liệu hay lưu trữ.
+ * @note Chỉ cập nhật các trường được phép. Log chỉ ghi tên thao tác và kết quả.
+ */
 static json_t *manage_account(sqlite3 *db, sqlite3_int64 actor, const char *action,
                               json_t *id, json_t *data) {
     if (!actor)
@@ -165,7 +237,15 @@ static json_t *manage_account(sqlite3 *db, sqlite3_int64 actor, const char *acti
     }
 }
 
-/** Tạo nhóm cho tài khoản đã đăng nhập trên socket gửi yêu cầu. */
+/**
+ * @brief Tạo nhóm cho tài khoản đang đăng nhập.
+ * @param[in] db Kết nối SQLite đang mở.
+ * @param[in] user_id ID tài khoản đang thao tác.
+ * @param[in] id ID yêu cầu để ghép phản hồi.
+ * @param[in] data Đối tượng data trong yêu cầu JSON.
+ * @return Phản hồi chứa group_id hoặc lỗi tạo nhóm.
+ * @note Người tạo được lấy từ phiên, trở thành chủ nhóm sau khi giao dịch hoàn tất.
+ */
 static json_t *create_group(sqlite3 *db, sqlite3_int64 user_id, json_t *id,
                             json_t *data) {
     if (!user_id)
@@ -183,13 +263,23 @@ static json_t *create_group(sqlite3 *db, sqlite3_int64 user_id, json_t *id,
     }
 }
 
-/** Đọc ID dương mà client TypeScript có thể biểu diễn chính xác. */
+/**
+ * @brief Đọc trường ID dương trong dữ liệu JSON.
+ * @param[in] data Đối tượng JSON chứa trường cần đọc.
+ * @param[in] key Tên trường cần đọc.
+ * @return ID hợp lệ hoặc 0 khi thiếu, sai kiểu hay ngoài miền số nguyên an toàn của TypeScript.
+ */
 static sqlite3_int64 read_id(json_t *data, const char *key) {
     json_int_t id = json_integer_value(json_object_get(data, key));
     return id > 0 && id <= 9007199254740991LL ? id : 0;
 }
 
-/** Chuyển mã nghiệp vụ nhóm thành phản hồi JSON. */
+/**
+ * @brief Chuyển mã nghiệp vụ nhóm thành phản hồi cho client.
+ * @param[in] id ID yêu cầu để ghép phản hồi.
+ * @param[in] result Kết quả nghiệp vụ nhóm.
+ * @return Phản hồi thành công với data rỗng hoặc mã lỗi tương ứng.
+ */
 static json_t *group_response(json_t *id, enum group_result result) {
     switch (result) {
     case GROUP_OK:
@@ -213,7 +303,14 @@ static json_t *group_response(json_t *id, enum group_result result) {
     }
 }
 
-/** Tra tên đăng nhập chính xác. ID 0 biểu thị không tìm thấy tài khoản. */
+/**
+ * @brief Tra ID người được mời theo tên đăng nhập chính xác.
+ * @param[in] db Kết nối SQLite đang mở.
+ * @param[in] username Tên đăng nhập kết thúc bằng NUL.
+ * @param[out] user_id ID tài khoản đang thao tác.
+ * @return 1 nếu truy vấn hoàn tất, 0 khi SQLite lỗi.
+ * @note Nếu tên không tồn tại, truy vấn vẫn thành công và user_id nhận 0.
+ */
 static int find_invitee(sqlite3 *db, const char *username, sqlite3_int64 *user_id) {
     sqlite3_stmt *stmt = NULL;
     int status = sqlite3_prepare_v2(db, "SELECT id FROM users WHERE username=?", -1,
@@ -227,7 +324,17 @@ static int find_invitee(sqlite3 *db, const char *username, sqlite3_int64 *user_i
     return status == SQLITE_ROW || status == SQLITE_DONE;
 }
 
-/** Kiểm tra dữ liệu trước khi gọi thao tác thành viên tương ứng. */
+/**
+ * @brief Xử lý lời mời, phản hồi lời mời, xóa thành viên và rời nhóm.
+ * @param[in] db Kết nối SQLite đang mở.
+ * @param[in] user_id ID tài khoản đang thao tác.
+ * @param[in] action Tên lệnh đã được dispatch() chọn.
+ * @param[in] id ID yêu cầu để ghép phản hồi.
+ * @param[in] data Chứa group_id và tham số của thao tác thành viên.
+ * @param[in,out] event Thông tin sự kiện chuyển cho vòng lặp socket.
+ * @return Phản hồi thành công hoặc lỗi dữ liệu, quyền hay nghiệp vụ nhóm.
+ * @note Chỉ đặt trường sự kiện sau khi giao dịch thành công. Vòng lặp socket dùng thông tin này để báo cho các phiên liên quan.
+ */
 static json_t *manage_group(sqlite3 *db, sqlite3_int64 user_id, const char *action,
                             json_t *id, json_t *data, struct protocol_event *event) {
     if (!user_id)
@@ -239,6 +346,7 @@ static json_t *manage_group(sqlite3 *db, sqlite3_int64 user_id, const char *acti
 
     if (strcmp(action, "invite_member") == 0) {
         sqlite3_int64 invitee_id = read_id(data, "invitee_id");
+        /* Chấp nhận một trong hai cách định danh người nhận lời mời. */
         if (json_object_get(data, "invitee_username")) {
             const char *username = json_string_value(json_object_get(data, "invitee_username"));
             if (!username || !*username || json_object_get(data, "invitee_id"))
@@ -293,8 +401,14 @@ static json_t *manage_group(sqlite3 *db, sqlite3_int64 user_id, const char *acti
 }
 
 /**
- * @brief Lưu tin của thành viên đã đăng nhập và trả ID cho client.
- * @param[out] message_id ID tin đã lưu trong SQLite.
+ * @brief Đọc nội dung tin nhóm và gọi group_send_message() với ID người gửi từ phiên.
+ * @param[in] db Kết nối SQLite đang mở.
+ * @param[in] user_id ID tài khoản đang thao tác.
+ * @param[in] id ID yêu cầu để ghép phản hồi.
+ * @param[in] data Chứa group_id và body của tin nhóm.
+ * @param[out] message_id Nhận ID tin sau khi lưu thành công.
+ * @return Phản hồi chứa message_id và trạng thái stored hoặc lỗi gửi tin.
+ * @note stored xác nhận server đã lưu tin. Người nhận gửi ACK ở bước riêng.
  */
 static json_t *send_group_message(sqlite3 *db, sqlite3_int64 user_id, json_t *id,
                                   json_t *data, sqlite3_int64 *message_id) {
@@ -315,7 +429,17 @@ static json_t *send_group_message(sqlite3 *db, sqlite3_int64 user_id, json_t *id
                                           "status", "stored"));
 }
 
-/** Phân trang theo ID. Chỉ hiển thị trạng thái trực tuyến của bạn bè. */
+/**
+ * @brief Lấy danh sách bạn bè hoặc lời mời kết bạn đến của phiên.
+ * @param[in] db Kết nối SQLite đang mở.
+ * @param[in] sessions Bảng phiên theo slot socket.
+ * @param[in] slot Chỉ số kết nối trong bảng phiên, từ 1 đến MAX_CLIENTS.
+ * @param[in] id ID yêu cầu để ghép phản hồi.
+ * @param[in] data Chứa after_id nếu tải trang tiếp theo.
+ * @param[in] requests Khác 0 để lấy lời mời đến, bằng 0 để lấy bạn bè.
+ * @return Phản hồi có tối đa 100 mục và next_after_id hoặc lỗi truy vấn.
+ * @note Tra cả hai chiều của friendships. Trạng thái online lấy từ phiên hiện tại của từng người bạn.
+ */
 static json_t *list_contacts(sqlite3 *db, const struct sessions *sessions, int slot,
                             json_t *id, json_t *data, int requests) {
     sqlite3_int64 user_id = sessions->user_id[slot];
@@ -345,6 +469,7 @@ static json_t *list_contacts(sqlite3 *db, const struct sessions *sessions, int s
     sqlite3_int64 last_id = 0;
     if (status == SQLITE_OK) {
         while ((status = sqlite3_step(stmt)) == SQLITE_ROW) {
+            /* Hàng thứ 101 chỉ báo còn trang. Trả ID cuối đã đưa vào mảng làm mốc. */
             if (json_array_size(items) == 100)
                 break;
             last_id = sqlite3_column_int64(stmt, 0);
@@ -374,7 +499,15 @@ static json_t *list_contacts(sqlite3 *db, const struct sessions *sessions, int s
                                           items, "next_after_id", next));
 }
 
-/** Trả danh sách nhóm của phiên hiện tại, theo ID tăng dần. */
+/**
+ * @brief Liệt kê nhóm đang mở mà tài khoản tham gia.
+ * @param[in] db Kết nối SQLite đang mở.
+ * @param[in] user_id ID tài khoản đang thao tác.
+ * @param[in] id ID yêu cầu để ghép phản hồi.
+ * @param[in] data Chứa after_id nếu tải trang tiếp theo.
+ * @return Phản hồi có tối đa 100 nhóm và next_after_id hoặc lỗi truy vấn.
+ * @note Đọc thêm một dòng để biết còn trang sau. Mốc tiếp theo là ID cuối đã trả về.
+ */
 static json_t *list_groups(sqlite3 *db, sqlite3_int64 user_id, json_t *id, json_t *data) {
     if (!user_id)
         return error_response(id, "NOT_AUTHENTICATED", "Bạn chưa đăng nhập.");
@@ -418,7 +551,15 @@ static json_t *list_groups(sqlite3 *db, sqlite3_int64 user_id, json_t *id, json_
         "next_after_id", status == SQLITE_ROW ? json_integer(last_id) : json_null()));
 }
 
-/** Danh sách thành viên chỉ dành cho người đang ở trong nhóm. */
+/**
+ * @brief Kiểm tra quyền xem và liệt kê thành viên của nhóm.
+ * @param[in] db Kết nối SQLite đang mở.
+ * @param[in] actor ID tài khoản thực hiện yêu cầu.
+ * @param[in] id ID yêu cầu để ghép phản hồi.
+ * @param[in] data Chứa group_id và after_id nếu tải trang tiếp theo.
+ * @return Phản hồi có tối đa 50 thành viên và next_after_id hoặc lỗi quyền, truy vấn.
+ * @note LEFT JOIN phân biệt người ngoài nhóm với thành viên đã đọc hết danh sách. Cờ owner xác định chủ nhóm.
+ */
 static json_t *list_group_members(sqlite3 *db, sqlite3_int64 actor, json_t *id, json_t *data) {
     if (!actor)
         return error_response(id, "NOT_AUTHENTICATED", "Bạn chưa đăng nhập.");
@@ -473,7 +614,16 @@ static json_t *list_group_members(sqlite3 *db, sqlite3_int64 actor, json_t *id, 
         "next_after_id", status == SQLITE_ROW ? json_integer(last_id) : json_null()));
 }
 
-/** Chỉ dùng danh tính từ socket. Người gửi nhận ID và thời gian để hiển thị tin. */
+/**
+ * @brief Kiểm tra người nhận và lưu tin riêng của tài khoản đang đăng nhập.
+ * @param[in] db Kết nối SQLite đang mở.
+ * @param[in] user_id ID tài khoản đang thao tác.
+ * @param[in] id ID yêu cầu để ghép phản hồi.
+ * @param[in] data Chứa recipient_id và body của tin riêng.
+ * @param[out] message_id Nhận ID tin sau khi lưu thành công.
+ * @return Phản hồi chứa message_id, created_at và trạng thái stored hoặc lỗi gửi tin.
+ * @note Quyền gửi dựa trên quan hệ bạn bè. Người nhận có thể đang offline.
+ */
 static json_t *send_private_message(sqlite3 *db, sqlite3_int64 user_id, json_t *id,
                                     json_t *data, sqlite3_int64 *message_id) {
     if (!user_id)
@@ -498,9 +648,15 @@ static json_t *send_private_message(sqlite3 *db, sqlite3_int64 user_id, json_t *
 }
 
 /**
- * Xác nhận từng tin theo tài khoản của socket, không tin user_id do client gửi.
- * DELETE ... RETURNING chỉ báo cho người gửi khi thực sự xóa một mục chờ.
- * ACK lặp hoặc sai người nhận không thay đổi dữ liệu và không phát sự kiện.
+ * @brief Xác nhận lượt giao tin của tài khoản trên socket hiện tại.
+ * @param[in] db Kết nối SQLite đang mở.
+ * @param[in] sessions Bảng phiên theo slot socket.
+ * @param[in] slot Chỉ số kết nối trong bảng phiên, từ 1 đến MAX_CLIENTS.
+ * @param[in] id ID yêu cầu để ghép phản hồi.
+ * @param[in] data Chứa message_id cần xác nhận.
+ * @param[in,out] event Thông tin sự kiện chuyển cho vòng lặp socket.
+ * @return Phản hồi chứa message_id và acknowledged hoặc lỗi xác nhận.
+ * @note Chỉ xóa lượt chờ đã được xếp gửi cho đúng người. ACK lặp hoặc sai người trả false và không phát message_delivered.
  */
 static json_t *ack_message(sqlite3 *db, const struct sessions *sessions, int slot,
                            json_t *id, json_t *data, struct protocol_event *event) {
@@ -541,9 +697,14 @@ static json_t *ack_message(sqlite3 *db, const struct sessions *sessions, int slo
 }
 
 /**
- * Đọc hai tin mới nhất trước before_id và dùng dòng thứ ba để báo còn trang.
- * Hai tin 4096 byte vẫn vừa frame 64 KiB kể cả khi JSON phải escape từng byte.
- * Tin riêng luôn gắn với người đang đăng nhập, kể cả sau khi hủy kết bạn.
+ * @brief Tải một trang lịch sử nhóm hoặc chat riêng theo ID giảm dần.
+ * @param[in] db Kết nối SQLite đang mở.
+ * @param[in] user_id ID tài khoản đang thao tác.
+ * @param[in] id ID yêu cầu để ghép phản hồi.
+ * @param[in] data Chứa group_id hoặc peer_id và mốc before_id tùy chọn.
+ * @param[in] group Khác 0 để đọc lịch sử nhóm, bằng 0 để đọc tin riêng.
+ * @return Phản hồi chứa tối đa hai tin và next_before_id hoặc lỗi truy vấn, quyền truy cập.
+ * @note Dòng thứ ba báo còn trang. Tin nhóm phải sau mốc tham gia, tin riêng được lấy theo cả hai chiều của cặp tài khoản.
  */
 static json_t *message_history(sqlite3 *db, sqlite3_int64 user_id, json_t *id,
                                json_t *data, int group) {
@@ -591,6 +752,7 @@ static json_t *message_history(sqlite3 *db, sqlite3_int64 user_id, json_t *id,
             status = SQLITE_DONE;
             break;
         }
+        /* Dòng thứ ba chỉ dùng để xác định có thể tải thêm tin cũ. */
         if (json_array_size(messages) == 2)
             break;
         last_id = sqlite3_column_int64(stmt, 0);
@@ -613,7 +775,14 @@ static json_t *message_history(sqlite3 *db, sqlite3_int64 user_id, json_t *id,
         "next_before_id", status == SQLITE_ROW ? json_integer(last_id) : json_null()));
 }
 
-/** Tra cứu tài khoản theo đúng username, chỉ trả dữ liệu công khai. */
+/**
+ * @brief Tra thông tin công khai của một tài khoản theo đúng username.
+ * @param[in] db Kết nối SQLite đang mở.
+ * @param[in] actor ID tài khoản thực hiện yêu cầu.
+ * @param[in] id ID yêu cầu để ghép phản hồi.
+ * @param[in] data Chứa username cần tìm.
+ * @return Phản hồi chứa user_id và username hoặc lỗi tìm tài khoản.
+ */
 static json_t *find_user(sqlite3 *db, sqlite3_int64 actor, json_t *id, json_t *data) {
     if (!actor)
         return error_response(id, "NOT_AUTHENTICATED", "Bạn chưa đăng nhập.");
@@ -631,7 +800,15 @@ static json_t *find_user(sqlite3 *db, sqlite3_int64 actor, json_t *id, json_t *d
                                           (json_int_t)user_id, "username", name));
 }
 
-/** Tìm theo cả hai tên. Ưu tiên username khớp chính xác khi nhiều người trùng tên hiển thị. */
+/**
+ * @brief Tìm theo tên đăng nhập hoặc tên hiển thị, ưu tiên kết quả khớp chính xác.
+ * @param[in] db Kết nối SQLite đang mở.
+ * @param[in] actor ID tài khoản thực hiện yêu cầu.
+ * @param[in] id ID yêu cầu để ghép phản hồi.
+ * @param[in] data Chứa từ khóa trong trường display_name.
+ * @return Phản hồi chứa tối đa 20 tài khoản hoặc lỗi tìm kiếm.
+ * @note Từ khóa nằm trong trường display_name. lower_name() xử lý chữ hoa thường, còn dấu tiếng Việt vẫn được giữ.
+ */
 static json_t *search_users(sqlite3 *db, sqlite3_int64 actor, json_t *id, json_t *data) {
     if (!actor)
         return error_response(id, "NOT_AUTHENTICATED", "Bạn chưa đăng nhập.");
@@ -668,7 +845,18 @@ static json_t *search_users(sqlite3 *db, sqlite3_int64 actor, json_t *id, json_t
     return success_response(id, json_pack("{s:o}", "users", users));
 }
 
-/** Bên thao tác nhận response, bên còn lại nhận event nếu đang online. */
+/**
+ * @brief Xử lý kết bạn, trả lời lời mời và hủy kết bạn theo tài khoản trong phiên.
+ * @param[in] db Kết nối SQLite đang mở.
+ * @param[in,out] sessions Bảng phiên theo slot socket.
+ * @param[in] slot Chỉ số kết nối trong bảng phiên, từ 1 đến MAX_CLIENTS.
+ * @param[in] action Tên lệnh đã được dispatch() chọn.
+ * @param[in] id ID yêu cầu để ghép phản hồi.
+ * @param[in] data Đối tượng data trong yêu cầu JSON.
+ * @param[in,out] event Thông tin sự kiện chuyển cho vòng lặp socket.
+ * @return Phản hồi chứa ID tài khoản liên quan hoặc lỗi nghiệp vụ.
+ * @note Khi hủy bạn thành công, chỉ kết thúc phiên chat với đúng người vừa bị hủy kết bạn.
+ */
 static json_t *manage_friend(sqlite3 *db, struct sessions *sessions, int slot,
                              const char *action, json_t *id, json_t *data,
                              struct protocol_event *event) {
@@ -727,7 +915,15 @@ static json_t *manage_friend(sqlite3 *db, struct sessions *sessions, int slot,
     }
 }
 
-/** Trả lời mời đang chờ của tài khoản đăng nhập, theo ID nhóm. */
+/**
+ * @brief Đọc các lời mời nhóm gửi tới tài khoản đang đăng nhập.
+ * @param[in] db Kết nối SQLite đang mở.
+ * @param[in] user_id ID tài khoản đang thao tác.
+ * @param[in] id ID yêu cầu để ghép phản hồi.
+ * @param[in] data Chứa after_id nếu tải trang tiếp theo.
+ * @return Phản hồi chứa tối đa 50 lời mời và next_after_id hoặc lỗi truy vấn.
+ * @note Mỗi mục gồm ID nhóm, tên nhóm và tên đăng nhập của người mời.
+ */
 static json_t *list_group_invites(sqlite3 *db, sqlite3_int64 user_id, json_t *id, json_t *data) {
     if (!user_id)
         return error_response(id, "NOT_AUTHENTICATED", "Bạn chưa đăng nhập.");
@@ -772,7 +968,16 @@ static json_t *list_group_invites(sqlite3 *db, sqlite3_int64 user_id, json_t *id
         "next_after_id", status == SQLITE_ROW ? json_integer(last_id) : json_null()));
 }
 
-/** Kiểm tra quan hệ bạn bè trước khi tra trạng thái online của đối phương. */
+/**
+ * @brief Kiểm tra quan hệ bạn bè và ghép hai slot đang online vào phiên chat riêng.
+ * @param[in] db Kết nối SQLite đang mở.
+ * @param[in,out] sessions Bảng phiên theo slot socket.
+ * @param[in] slot Chỉ số kết nối trong bảng phiên, từ 1 đến MAX_CLIENTS.
+ * @param[in] id ID yêu cầu để ghép phản hồi.
+ * @param[in] data Chứa peer_id của người muốn trò chuyện.
+ * @return Phản hồi thành công hoặc lỗi xác thực, quyền, offline hay đang bận.
+ * @note Gọi lại với cùng đối phương vẫn thành công. Mỗi slot chỉ liên kết với một đối phương tại một thời điểm.
+ */
 static json_t *start_chat(sqlite3 *db, struct sessions *sessions, int slot,
                           json_t *id, json_t *data) {
     if (!sessions->user_id[slot])
@@ -790,6 +995,7 @@ static json_t *start_chat(sqlite3 *db, struct sessions *sessions, int slot,
     int peer = session_find(sessions, peer_id);
     if (!peer)
         return error_response(id, "PEER_OFFLINE", "Người này hiện không online.");
+    /* Yêu cầu mở lại đúng phiên hiện tại không tạo liên kết mới. */
     if (sessions->chat_peer[slot] == peer)
         return success_response(id, json_object());
     if (sessions->chat_peer[slot] || sessions->chat_peer[peer])
@@ -800,7 +1006,16 @@ static json_t *start_chat(sqlite3 *db, struct sessions *sessions, int slot,
     return success_response(id, json_object());
 }
 
-/** Kiểm tra các trường chung trước khi chuyển yêu cầu tới từng nghiệp vụ. */
+/**
+ * @brief Kiểm tra cấu trúc yêu cầu và chọn hàm xử lý theo action.
+ * @param[in] db Kết nối SQLite đang mở.
+ * @param[in,out] sessions Bảng phiên theo slot socket.
+ * @param[in] slot Chỉ số kết nối trong bảng phiên, từ 1 đến MAX_CLIENTS.
+ * @param[in] request Bản tin JSON có type, id, action và data.
+ * @param[in,out] event Thông tin sự kiện chuyển cho vòng lặp socket.
+ * @return Đối tượng JSON phản hồi hoặc NULL nếu tạo phản hồi thất bại.
+ * @note Dùng user_id từ slot cho các thao tác cần đăng nhập. Lệnh không hỗ trợ trả UNKNOWN_ACTION.
+ */
 static json_t *dispatch(sqlite3 *db, struct sessions *sessions, int slot,
                         json_t *request, struct protocol_event *event) {
     json_t *id = json_object_get(request, "id");
@@ -875,6 +1090,17 @@ static json_t *dispatch(sqlite3 *db, struct sessions *sessions, int slot,
     return error_response(id, "UNKNOWN_ACTION", "Lệnh chưa được hỗ trợ.");
 }
 
+/**
+ * @brief Giải mã payload JSON, điều phối yêu cầu và ghi log lỗi giao thức.
+ * @param[in] db Kết nối SQLite đang mở.
+ * @param[in,out] sessions Bảng phiên theo slot socket.
+ * @param[in] slot Chỉ số kết nối trong bảng phiên, từ 1 đến MAX_CLIENTS.
+ * @param[in] payload Vùng dữ liệu của bản tin.
+ * @param[in] size Số byte của payload.
+ * @param[out] event Nhận thông tin sự kiện của yêu cầu hiện tại, mặc định bằng 0.
+ * @return Chuỗi JSON phản hồi do bên gọi free(), hoặc NULL nếu không tạo được phản hồi.
+ * @note Khởi tạo lại event cho mỗi request. Payload được đọc theo số byte thực nhận và có thể thiếu ký tự NUL cuối.
+ */
 char *protocol_handle(sqlite3 *db, struct sessions *sessions, int slot,
                       const uint8_t *payload, size_t size, struct protocol_event *event) {
     *event = (struct protocol_event){0};
@@ -886,6 +1112,7 @@ char *protocol_handle(sqlite3 *db, struct sessions *sessions, int slot,
     json_decref(request);
     if (!response)
         return NULL;
+    /* Chỉ ghi mã lỗi giao thức đã xác định, tránh ghi dữ liệu yêu cầu. */
     const char *code = json_string_value(json_object_get(json_object_get(response, "error"), "code"));
     if (code && strcmp(code, "INVALID_JSON") == 0)
         log_server_event(db, sessions->user_id[slot], "invalid_json", 0);

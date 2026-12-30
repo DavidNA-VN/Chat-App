@@ -221,7 +221,7 @@ authForm.onsubmit = (event) => {
   void run(element("auth-submit"), element("auth-error"), async () => {
     const form = new FormData(authForm);
     try { await chat.connect(); }
-    catch { throw new Error("Chưa thể mở Trạm. Vui lòng thử lại."); }
+    catch { throw new Error("Chưa thể mở CHAT_APP. Vui lòng thử lại."); }
     const credentials = { username: String(form.get("username")), password: String(form.get("password")) };
     if (registering) await request("register", credentials);
     // IPC có thể chuyển event trước khi Promise đăng nhập được giải quyết.
@@ -1026,7 +1026,7 @@ function handleEvent(event: ServerEvent) {
     renderFriends();
     const reason = event.data.reason === "stopped" ? " đã dừng trò chuyện."
       : event.data.reason === "logout" ? " đã đăng xuất." : " đã mất kết nối.";
-    feedback(notice, peerName(event.data.peer_id) + reason);
+    feedback(notice, peerName(evenjhjhjhhjhhjhjhjhhjhjhjjhjjjhjhjht.data.peer_id) + reason);
   }
   if (event.action === "group_invite") {
     void refreshInvites();

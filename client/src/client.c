@@ -1,6 +1,9 @@
-/** @file client.c
- * Cầu nối giữa JSON từng dòng trên stdin/stdout và các frame trên TCP.
- * Mọi thông báo chẩn đoán đi qua stderr để Electron đọc stdout theo dòng.
+/**
+ * @file client.c
+ * @brief Cầu nối giữa Electron và server TCP.
+ *
+ * Đọc JSON từng dòng từ stdin, đóng frame và gửi qua socket.
+ * Nhận frame từ server, ghi JSON ra stdout. Thông báo lỗi đi qua stderr.
  */
 #define _POSIX_C_SOURCE 200809L
 #include "frame.h"
@@ -29,7 +32,13 @@ struct client {
     size_t sent;
 };
 
-/** Thử lần lượt các địa chỉ của host rồi chuyển socket sang chế độ không chặn. */
+/**
+ * @brief Thử từng địa chỉ của máy chủ cho đến khi kết nối TCP thành công.
+ * @param[in] host Tên máy hoặc địa chỉ IP của server.
+ * @param[in] port Cổng TCP dạng chuỗi số.
+ * @return Socket đã kết nối hoặc -1 nếu thất bại.
+ * @note connect() chạy trước khi bật O_NONBLOCK. Bên gọi chịu trách nhiệm đóng socket.
+ */
 static int connect_server(const char *host, const char *port) {
     struct addrinfo hints = {.ai_socktype = SOCK_STREAM, .ai_flags = AI_NUMERICSERV};
     struct addrinfo *addresses;
@@ -63,14 +72,17 @@ static int connect_server(const char *host, const char *port) {
 }
 
 /**
- * Xử lý một dòng stdin, giữ tối đa một frame chờ gửi.
- * @return 1 nếu đã lấy một dòng, 0 nếu cần đọc thêm, -1 khi gặp lỗi.
+ * @brief Tách một dòng JSON từ stdin và chuẩn bị tối đa một frame chờ gửi.
+ * @param[in,out] client Bộ đệm stdin và frame chờ gửi của client.
+ * @return 1 nếu đã xử lý một dòng, 0 nếu cần đọc thêm, -1 nếu quá dài hoặc đóng frame thất bại.
+ * @note Dòng rỗng hoặc sai kiểu bị bỏ qua. Khi gặp EOF, xử lý cả dòng cuối chưa có newline.
  */
 static int prepare_request(struct client *client) {
     char *end = memchr(client->line, '\n', client->used);
     if (!end && !client->eof && client->used < sizeof(client->line))
         return 0;
     size_t size = end ? (size_t)(end - client->line) : client->used;
+    /* Tính số byte cần bỏ khỏi stdin trước khi loại CR khỏi payload. */
     size_t consumed = size + (end != NULL);
     if (size && client->line[size - 1] == '\r')
         size--;
@@ -90,12 +102,19 @@ static int prepare_request(struct client *client) {
             return -1;
         }
     }
+    /* Giữ lại các dòng tiếp theo nếu read() lấy nhiều yêu cầu cùng lúc. */
     client->used -= consumed;
     memmove(client->line, client->line + consumed, client->used);
     return 1;
 }
 
-/** Ghi tiếp từ byte đầu tiên chưa gửi, kể cả khi send() chỉ ghi được một phần. */
+/**
+ * @brief Gửi tiếp phần frame chưa ghi vào socket.
+ * @param[in] fd Socket TCP đã kết nối tới server.
+ * @param[in,out] client Trạng thái gửi nhận của kết nối.
+ * @return 0 nếu có thể tiếp tục, -1 nếu lỗi kết nối.
+ * @note Chỉ tăng pending khi toàn bộ frame đã được gửi. Nếu send() trả EAGAIN thì giữ nguyên offset.
+ */
 static int send_request(int fd, struct client *client) {
     ssize_t count = send(fd, client->wire + client->sent,
                          client->length - client->sent, 0);
@@ -110,12 +129,20 @@ static int send_request(int fd, struct client *client) {
         free(client->wire);
         client->wire = NULL;
         client->sent = 0;
+        /* Chỉ đếm yêu cầu đã gửi hết frame, kể cả khi chưa có phản hồi. */
         client->pending++;
     }
     return 0;
 }
 
-/** Mỗi sự kiện được chuyển ngay cho giao diện, độc lập với số phản hồi đang chờ. */
+/**
+ * @brief Chuyển response hoặc event từ server thành một dòng JSON cho Electron.
+ * @param[in,out] client Trạng thái client dùng để cập nhật số phản hồi đang chờ.
+ * @param[in] payload Vùng dữ liệu của bản tin.
+ * @param[in] size Số byte của payload.
+ * @return 0 nếu ghi thành công, -1 nếu bản tin sai hoặc lỗi stdout.
+ * @note Chỉ response làm giảm pending. Electron Main dùng id để ghép phản hồi với yêu cầu.
+ */
 static int publish(struct client *client, const uint8_t *payload, size_t size) {
     json_t *message = json_loadb((const char *)payload, size, JSON_REJECT_DUPLICATES, NULL);
     const char *type = json_string_value(json_object_get(message, "type"));
@@ -124,6 +151,7 @@ static int publish(struct client *client, const uint8_t *payload, size_t size) {
         json_decref(message);
         return -1;
     }
+    /* Event có thể đến giữa các phản hồi và không làm giảm pending. */
     if (strcmp(type, "response") == 0 && client->pending)
         client->pending--;
     int result = json_dumpf(message, stdout, JSON_COMPACT);
@@ -135,7 +163,13 @@ static int publish(struct client *client, const uint8_t *payload, size_t size) {
     return 0;
 }
 
-/** Đọc một đoạn TCP và chuyển tất cả các frame đã hoàn chỉnh sang stdout. */
+/**
+ * @brief Đọc một đoạn TCP và chuyển các frame hoàn chỉnh sang stdout.
+ * @param[in] fd Socket TCP đã kết nối tới server.
+ * @param[in,out] client Trạng thái gửi nhận của kết nối.
+ * @return 0 nếu có thể tiếp tục, -1 nếu mất kết nối, frame sai hoặc ghi stdout lỗi.
+ * @note Mỗi lần recv() lấy tối đa CHUNK_SIZE byte. Reader giữ phần dở cho lần đọc sau.
+ */
 static int receive_messages(int fd, struct client *client) {
     uint8_t buffer[CHUNK_SIZE];
     ssize_t count = recv(fd, buffer, sizeof(buffer), 0);
@@ -170,7 +204,13 @@ static int receive_messages(int fd, struct client *client) {
     return 0;
 }
 
-/** Theo dõi đồng thời stdin và TCP. Khi stdin đóng, nhận nốt phản hồi đã yêu cầu. */
+/**
+ * @brief Theo dõi stdin và socket TCP bằng một vòng lặp poll().
+ * @param[in] fd Socket TCP đã kết nối tới server.
+ * @param[in,out] client Trạng thái gửi nhận của kết nối.
+ * @return 0 khi hết đầu vào và đã nhận đủ phản hồi, -1 khi lỗi hoặc hết thời gian chờ.
+ * @note Tạm ngừng đọc stdin khi còn frame chờ gửi. Socket vẫn được theo dõi để nhận sự kiện từ server.
+ */
 static int run_client(int fd, struct client *client) {
     for (;;) {
         while (!client->wire && client->used) {
@@ -180,13 +220,16 @@ static int run_client(int fd, struct client *client) {
             if (result == 0)
                 break;
         }
+        /* Khi stdin đóng, chờ nốt các response đã gửi trước khi thoát. */
         int draining = client->eof && !client->wire;
         if (draining && !client->pending)
             return 0;
+        /* fd âm khiến poll() bỏ qua stdin trong lúc còn frame chờ gửi. */
         struct pollfd fds[] = {
             {.fd = client->wire || client->eof ? -1 : STDIN_FILENO, .events = POLLIN},
             {.fd = fd, .events = POLLIN | (client->wire ? POLLOUT : 0)}
         };
+        /* Timeout áp dụng cho từng lần chờ khi đang nhận nốt phản hồi. */
         int ready = poll(fds, 2, draining ? DRAIN_TIMEOUT_MS : -1);
         if (ready < 0) {
             if (errno == EINTR)
@@ -198,6 +241,7 @@ static int run_client(int fd, struct client *client) {
             fprintf(stderr, "Timed out waiting for server response\n");
             return -1;
         }
+        /* Đọc cả khi có POLLHUP vì socket có thể còn byte trước EOF. */
         if ((fds[1].revents & (POLLIN | POLLHUP | POLLERR)) &&
             receive_messages(fd, client) < 0)
             return -1;
@@ -220,7 +264,13 @@ static int run_client(int fd, struct client *client) {
     }
 }
 
-/** Chạy một tiến trình client cho một kết nối TCP. */
+/**
+ * @brief Khởi động client C cho một kết nối TCP và dọn tài nguyên khi kết thúc.
+ * @param[in] argc Số đối số dòng lệnh, gồm tên chương trình.
+ * @param[in] argv Tên chương trình, địa chỉ server và cổng TCP.
+ * @return 0 khi kết thúc bình thường, 1 khi tham số sai hoặc xảy ra lỗi.
+ * @note Nhận HOST PORT từ dòng lệnh. stdout dành cho JSON, stderr dành cho thông báo chẩn đoán.
+ */
 int main(int argc, char **argv) {
     char *end;
     long port = argc == 3 ? strtol(argv[2], &end, 10) : 0;

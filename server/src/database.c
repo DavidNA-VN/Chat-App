@@ -1,9 +1,21 @@
+/**
+ * @file database.c
+ * @brief Mở SQLite và hỗ trợ tìm kiếm tên tiếng Việt.
+ *
+ * Đăng ký lower_name() trên kết nối và kiểm tra các cột cần cho schema 4.
+ */
 #include "database.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <wctype.h>
 
-/** SQLite lower() mặc định chỉ đổi chữ ASCII. Đổi từng ký tự tiếng Việt trước khi tìm. */
+/**
+ * @brief Chuyển tên UTF-8 thành chữ thường cho truy vấn tìm kiếm của SQLite.
+ * @param[out] ctx Ngữ cảnh để trả kết quả cho SQLite.
+ * @param[in] argc Số đối số của hàm SQL, luôn bằng 1.
+ * @param[in] args Mảng đối số, phần tử đầu tiên chứa tên cần đổi.
+ * @note Dùng locale của server để đổi hoa thường tiếng Việt. SQLite sao chép chuỗi kết quả trước khi hàm trả về.
+ */
 static void lower_name(sqlite3_context *ctx, int argc, sqlite3_value **args) {
     (void)argc;
     const char *text = (const char *)sqlite3_value_text(args[0]);
@@ -22,6 +34,12 @@ static void lower_name(sqlite3_context *ctx, int argc, sqlite3_value **args) {
         sqlite3_result_text(ctx, result, (int)bytes, SQLITE_TRANSIENT);
 }
 
+/**
+ * @brief Mở database có sẵn, đăng ký hàm tìm tên và bật khóa ngoại.
+ * @param[in] path Đường dẫn tới file SQLite đã khởi tạo.
+ * @return Kết nối SQLite đã kiểm tra hoặc NULL nếu mở hay kiểm tra cấu trúc thất bại.
+ * @note Các câu SELECT LIMIT 0 kiểm tra cột bắt buộc. Bên gọi đóng kết nối bằng sqlite3_close().
+ */
 sqlite3 *database_open(const char *path) {
     sqlite3 *db = NULL;
     /* Tránh tạo nhầm database rỗng khi chạy server từ thư mục khác. */
@@ -31,6 +49,7 @@ sqlite3 *database_open(const char *path) {
                                          NULL, lower_name, NULL, NULL);
     if (status == SQLITE_OK)
         status = sqlite3_exec(db, "PRAGMA foreign_keys = ON", NULL, NULL, NULL);
+    /* Kiểm tra cấu trúc bảng bằng LIMIT 0 trước khi phục vụ kết nối. */
     if (status == SQLITE_OK)
         status = sqlite3_exec(db, "SELECT id, username, password_hash, display_name, created_at FROM users LIMIT 0",
                               NULL, NULL, NULL);

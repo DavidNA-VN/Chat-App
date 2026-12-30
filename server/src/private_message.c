@@ -1,7 +1,20 @@
+/**
+ * @file private_message.c
+ * @brief Lưu tin nhắn riêng và lượt chờ giao trong SQLite.
+ *
+ * Mỗi tin được lưu một lần, kể cả khi người nhận đang offline.
+ */
 #include "private_message.h"
 #include <string.h>
 
-/** Giữ cả tin online trong hàng chờ cho đến khi người nhận xác nhận đã nhận. */
+/**
+ * @brief Tạo một lượt chờ giao tin riêng cho người nhận.
+ * @param[in] db Kết nối SQLite đang mở.
+ * @param[in] recipient ID người nhận.
+ * @param[in] message_id ID tin nhắn.
+ * @return 1 khi thêm đúng một hàng, 0 nếu thất bại.
+ * @note Cả người online và offline đều có lượt chờ cho đến khi ACK.
+ */
 static int enqueue_delivery(sqlite3 *db, sqlite3_int64 recipient, sqlite3_int64 message_id) {
     const char *sql = "INSERT INTO pending_message_deliveries(user_id,message_id) VALUES(?1,?2)";
     sqlite3_stmt *stmt = NULL;
@@ -16,7 +29,17 @@ static int enqueue_delivery(sqlite3 *db, sqlite3_int64 recipient, sqlite3_int64 
     return status == SQLITE_DONE && sqlite3_changes(db) == 1;
 }
 
-/** Kiểm tra quan hệ ngay khi ghi tin, độc lập với phiên start_chat và trạng thái online. */
+/**
+ * @brief Lưu tin riêng và lượt chờ giao trong cùng giao dịch.
+ * @param[in] db Kết nối SQLite đang mở.
+ * @param[in] sender ID người gửi.
+ * @param[in] recipient ID người nhận.
+ * @param[in] body Nội dung tin nhắn UTF-8, tối đa 4096 byte.
+ * @param[out] message_id Nhận ID tin sau khi lưu thành công.
+ * @param[out] created_at Nhận thời điểm lưu tin theo giây Unix.
+ * @return PRIVATE_OK sau commit, PRIVATE_INVALID_MESSAGE nếu nội dung sai, PRIVATE_NOT_FRIENDS nếu chưa kết bạn, PRIVATE_ERROR khi ghi lỗi.
+ * @note Kiểm tra quan hệ ngay trong INSERT SELECT. Tin riêng có thể gửi khi người nhận offline hoặc chưa mở phiên chat.
+ */
 enum private_result private_send(sqlite3 *db, sqlite3_int64 sender,
                                  sqlite3_int64 recipient, const char *body,
                                  sqlite3_int64 *message_id, sqlite3_int64 *created_at) {
@@ -47,6 +70,7 @@ enum private_result private_send(sqlite3 *db, sqlite3_int64 sender,
         return status == SQLITE_DONE ? PRIVATE_NOT_FRIENDS : PRIVATE_ERROR;
     }
 
+    /* Đọc kết quả RETURNING trước khi bước tiếp tới SQLITE_DONE và giải phóng statement. */
     sqlite3_int64 id = sqlite3_column_int64(stmt, 0);
     sqlite3_int64 timestamp = sqlite3_column_int64(stmt, 1);
     status = sqlite3_step(stmt);

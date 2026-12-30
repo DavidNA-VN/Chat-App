@@ -85,9 +85,7 @@ label { display: grid; gap: 6px; font-weight: 600; }
 .login-photos.is-stacked .second-photo { z-index: 1; transform: translate(4%, 3%) rotate(2.5deg) scale(.93); opacity: .18; }
 .login-photos.is-stacked.show-second .station-photo:first-child { transform: translate(-3%, 2%) rotate(-2.5deg) scale(.94); }
 .login-photos.is-stacked.show-second .second-photo { transform: translate(1%, -1%) rotate(1deg) scale(.97); opacity: 1; }
-.welcome h1 { font-size: clamp(27px, 3.8vw, 49px); line-height: 1.15; letter-spacing: -.045em; margin: 16px 0 8px; }
-.welcome p { color: var(--muted); }
-.welcome h1, .welcome p { margin-inline-start: 12px; }
+.welcome p { color: var(--muted); margin-top: 16px; margin-inline-start: 12px; }
 #action-form, #auth, .auth-fields { display: grid; gap: 14px; }
 #auth { padding: 12px clamp(4px, 1.8vw, 20px); gap: 26px; }
 .auth-brand { font-size: 20px; font-weight: 700; }

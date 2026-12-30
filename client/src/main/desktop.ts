@@ -79,8 +79,8 @@ ipcMain.handle("chat:request", async ({ sender }, action: string, data: object) 
 /** Mỗi cửa sổ có một phiên riêng, kể cả khi mở bằng Ctrl+N. */
 function openWindow() {
   const win = new BrowserWindow({
-    width: 1280, height: 820, minWidth: 720, minHeight: 570, title: "Trạm",
-    icon: join(desktopDir, "tram-mark.png"),
+    width: 1280, height: 820, minWidth: 720, minHeight: 570, title: app.getName(),
+    icon: join(desktopDir, "chat-icon.png"),
     webPreferences: { preload: join(__dirname, "preload.js"), sandbox: true,
       contextIsolation: true, nodeIntegration: false },
   });
@@ -101,6 +101,7 @@ function openWindow() {
   void win.loadFile(join(__dirname, "../../src/desktop/index.html"));
 }
 
+app.setName("CHAT_APP");
 app.whenReady().then(() => {
   if (process.argv.includes("--watch-ui")) watchInterface();
   Menu.setApplicationMenu(null);

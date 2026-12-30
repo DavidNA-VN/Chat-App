@@ -1,5 +1,9 @@
-/** @file server.c
- * Server TCP xử lý yêu cầu JSON bằng socket non-blocking và poll().
+/**
+ * @file server.c
+ * @brief Server TCP dùng poll() và socket non-blocking.
+ *
+ * Nhận kết nối, tách frame, xử lý JSON và xếp phản hồi vào bộ đệm gửi.
+ * Mỗi slot giữ riêng socket, phiên và trạng thái gửi nhận.
  */
 #include "database.h"
 #include "logger.h"
@@ -39,9 +43,9 @@ struct server {
 };
 
 /**
- * Bật O_NONBLOCK và giữ các cờ trạng thái hiện có của socket.
- * @param[in] fd Mô tả tệp của socket đã mở.
- * @return 0 khi thành công, -1 nếu fcntl() thất bại.
+ * @brief Bật O_NONBLOCK trên socket và giữ các cờ trạng thái hiện có.
+ * @param[in] fd File descriptor của socket.
+ * @return 0 khi thành công, -1 khi fcntl() thất bại.
  */
 static int nonblocking(int fd) {
     int flags = fcntl(fd, F_GETFL, 0);
@@ -51,9 +55,10 @@ static int nonblocking(int fd) {
 }
 
 /**
- * Đặt socket ở chế độ không chặn và bật TCP keepalive.
- * Sau 60 giây không có dữ liệu, TCP gửi tối đa 3 gói thăm dò cách nhau
- * 10 giây để phát hiện kết nối bị mất mà chưa nhận được FIN hoặc RST.
+ * @brief Bật chế độ không chặn và TCP keepalive cho socket mới nhận.
+ * @param[in] fd File descriptor của socket.
+ * @return 0 khi cấu hình thành công, -1 khi một tùy chọn thất bại.
+ * @note Sau 60 giây rảnh, TCP thăm dò tối đa 3 lần cách nhau 10 giây. Bên gọi đóng socket nếu cấu hình lỗi.
  */
 static int configure_client(int fd) {
     int enabled = 1, idle = 60, interval = 10, probes = 3;
@@ -66,12 +71,19 @@ static int configure_client(int fd) {
     return 0;
 }
 
-/** Đóng frame cho cả phản hồi và sự kiện, giữ lại phần chưa gửi của lượt trước. */
+/**
+ * @brief Đóng frame và nối phản hồi hoặc sự kiện vào hàng gửi của client.
+ * @param[in,out] client Trạng thái gửi nhận của kết nối.
+ * @param[in] message Chuỗi JSON kết thúc bằng NUL, được sao chép vào frame.
+ * @return 0 khi xếp thành công, -1 nếu đóng frame, cấp phát hoặc giới hạn hàng gửi thất bại.
+ * @note Dồn byte chưa gửi về đầu rồi đặt sent về 0. Bên gọi xử lý đóng kết nối khi hàm báo lỗi.
+ */
 static int queue_message(struct client *client, const char *message) {
     uint8_t *wire;
     size_t wire_size;
     if (frame_encode(message, strlen(message), &wire, &wire_size) < 0)
         return -1;
+    /* Chỉ tính phần chưa gửi vào giới hạn 1 MiB của mỗi client. */
     size_t pending = client->length - client->sent;
     if (pending + wire_size > OUTPUT_LIMIT) {
         free(wire);
@@ -93,7 +105,13 @@ static int queue_message(struct client *client, const char *message) {
     return 0;
 }
 
-/** Báo cho đúng tài khoản liên quan để client tải lại danh sách đã thay đổi. */
+/**
+ * @brief Báo thay đổi quan hệ bạn bè cho tài khoản liên quan đang online.
+ * @param[in,out] server Trạng thái chung của server và các slot client.
+ * @param[in] actor ID tài khoản thực hiện yêu cầu.
+ * @param[in] event Thông tin sự kiện chuyển cho vòng lặp socket.
+ * @note Sự kiện chứa ID người thao tác để phía nhận cập nhật danh sách.
+ */
 static void notify_friend(struct server *server, sqlite3_int64 actor,
                           const struct protocol_event *event) {
     int slot = session_find(&server->sessions, event->recipient_id);
@@ -108,7 +126,13 @@ static void notify_friend(struct server *server, sqlite3_int64 actor,
         shutdown(server->sockets[slot].fd, SHUT_RDWR);
 }
 
-/** Chỉ thông báo thay đổi trạng thái cho bạn bè đang có phiên hoạt động. */
+/**
+ * @brief Báo trạng thái trực tuyến cho bạn bè đang có phiên đăng nhập.
+ * @param[in,out] server Trạng thái chung của server và các slot client.
+ * @param[in] user_id ID tài khoản cần tra trạng thái.
+ * @param[in] online Khác 0 khi đăng nhập, bằng 0 khi offline.
+ * @note Tìm bạn bè ở cả hai cột ID của friendships rồi tra slot bằng session_find().
+ */
 static void notify_presence(struct server *server, sqlite3_int64 user_id, int online) {
     const char *sql = "SELECT user_high_id FROM friendships WHERE user_low_id = ?1 "
                       "UNION ALL SELECT user_low_id FROM friendships WHERE user_high_id = ?1";
@@ -133,7 +157,12 @@ static void notify_presence(struct server *server, sqlite3_int64 user_id, int on
     sqlite3_finalize(stmt);
 }
 
-/** Đánh thức đúng các phiên online có tin mới, kể cả khi đang tải tin cũ. */
+/**
+ * @brief Đánh dấu phiên online có tin mới cần lấy từ hàng chờ SQLite.
+ * @param[in,out] server Trạng thái chung của server và các slot client.
+ * @param[in] message_id ID tin nhắn.
+ * @note Người offline giữ lượt giao trong database để nhận sau khi đăng nhập.
+ */
 static void schedule_message(struct server *server, sqlite3_int64 message_id) {
     const char *sql = "SELECT user_id FROM pending_message_deliveries WHERE message_id=?";
     sqlite3_stmt *stmt = NULL;
@@ -152,7 +181,13 @@ static void schedule_message(struct server *server, sqlite3_int64 message_id) {
     sqlite3_finalize(stmt);
 }
 
-/** Dùng cùng định dạng event và message_id cho lần phát đầu và các lần giao lại. */
+/**
+ * @brief Tạo sự kiện tin riêng hoặc tin nhóm từ hàng kết quả của deliver_pending().
+ * @param[in,out] client Trạng thái gửi nhận của kết nối.
+ * @param[in] row Statement đang trỏ đến một hàng tin chờ giao.
+ * @return 0 khi xếp frame thành công, -1 nếu tạo JSON hoặc xếp gửi thất bại.
+ * @note Cột group_id có giá trị thì phát group_message. Tin giao lại giữ nguyên message_id.
+ */
 static int queue_delivery(struct client *client, sqlite3_stmt *row) {
     int group = sqlite3_column_type(row, 1) != SQLITE_NULL;
     json_t *message = json_pack("{s:s,s:s,s:{s:I,s:I,s:I,s:s,s:I}}",
@@ -170,9 +205,11 @@ static int queue_delivery(struct client *client, sqlite3_stmt *row) {
 }
 
 /**
- * Mỗi lượt poll chỉ xếp một lô nhỏ để client chậm không chiếm hết bộ đệm.
- * Mốc ID chỉ sống trong phiên. Mất kết nối trước ACK thì SQLite vẫn giữ tin.
- * Kiểm tra lại mốc tham gia nhóm để không giao lịch sử trước khi vào nhóm.
+ * @brief Đọc một lô tin chờ theo thứ tự ID và xếp vào bộ đệm gửi.
+ * @param[in,out] server Trạng thái chung của server và các slot client.
+ * @param[in] slot Chỉ số kết nối trong bảng phiên, từ 1 đến MAX_CLIENTS.
+ * @return 0 nếu hoàn tất hoặc tạm hoãn, -1 nếu truy vấn hay xếp gửi lỗi.
+ * @note Mỗi lượt lấy tối đa 8 tin. last_queued chỉ đánh dấu đã xếp gửi trong phiên, còn ACK mới xóa lượt chờ.
  */
 static int deliver_pending(struct server *server, int slot) {
     struct client *client = &server->clients[slot];
@@ -185,6 +222,7 @@ static int deliver_pending(struct server *server, int slot) {
         "WHERE p.user_id=?1 AND p.message_id>?2 AND (m.recipient_id=?1 OR EXISTS ("
         "SELECT 1 FROM group_members g WHERE g.group_id=m.group_id AND g.user_id=?1 "
         "AND m.id>g.history_after_id)) ORDER BY p.message_id LIMIT ?3";
+    /* Con trỏ này thuộc phiên hiện tại. Lần đăng nhập sau bắt đầu lại từ 0. */
     sqlite3_int64 *cursor = &server->sessions.last_queued[slot];
     sqlite3_stmt *stmt = NULL;
     int status = sqlite3_prepare_v2(server->db, sql, -1, &stmt, NULL);
@@ -208,7 +246,13 @@ static int deliver_pending(struct server *server, int slot) {
     return status == SQLITE_DONE ? 0 : -1;
 }
 
-/** Báo cho người gửi đang online sau ACK đầu tiên của từng người nhận. */
+/**
+ * @brief Báo người gửi đang online khi một người nhận xác nhận tin.
+ * @param[in,out] server Trạng thái chung của server và các slot client.
+ * @param[in] recipient ID người vừa gửi ACK.
+ * @param[in] event Thông tin sự kiện chuyển cho vòng lặp socket.
+ * @note Mỗi sự kiện message_delivered ứng với một cặp message_id và recipient_id.
+ */
 static void notify_delivered(struct server *server, sqlite3_int64 recipient,
                              const struct protocol_event *event) {
     int slot = session_find(&server->sessions, event->ack_sender_id);
@@ -223,7 +267,15 @@ static void notify_delivered(struct server *server, sqlite3_int64 recipient,
         shutdown(server->sockets[slot].fd, SHUT_RDWR);
 }
 
-/** Gửi sự kiện cuộc trò chuyện cho đúng socket đối phương. */
+/**
+ * @brief Báo cho đối phương khi phiên chat riêng bắt đầu hoặc kết thúc.
+ * @param[in,out] server Trạng thái chung của server và các slot client.
+ * @param[in] peer Slot đối phương, bằng 0 nếu không có phiên.
+ * @param[in] user_id ID tài khoản có trạng thái chat thay đổi.
+ * @param[in] action Sự kiện chat_started hoặc chat_ended.
+ * @param[in] reason Lý do thay đổi phiên do server quy định.
+ * @note peer là chỉ số slot. Trường peer_id trong JSON là ID tài khoản phía bên kia.
+ */
 static void notify_chat(struct server *server, int peer, sqlite3_int64 user_id,
                         const char *action, const char *reason) {
     if (!peer)
@@ -237,10 +289,10 @@ static void notify_chat(struct server *server, int peer, sqlite3_int64 user_id,
 }
 
 /**
- * Ghi log bằng ID hiện tại trước khi xóa phiên và thông báo cho bạn bè.
- * Đóng socket, giải phóng frame đang nhận dở và bộ đệm gửi để tái sử dụng slot.
- * @param[in,out] server Trạng thái kết nối và phiên do vòng lặp poll() quản lý.
- * @param[in] slot Chỉ số của kết nối cần đóng, từ 1 đến MAX_CLIENTS.
+ * @brief Thu hồi phiên, đóng socket và giải phóng tài nguyên của một kết nối.
+ * @param[in,out] server Trạng thái chung của server và các slot client.
+ * @param[in] slot Chỉ số kết nối trong bảng phiên, từ 1 đến MAX_CLIENTS.
+ * @note Lấy ID và slot đối phương trước khi xóa phiên. Đặt fd về -1 để poll() bỏ qua slot đã giải phóng.
  */
 static void disconnect(struct server *server, int slot) {
     struct pollfd *socket = &server->sockets[slot];
@@ -260,7 +312,13 @@ static void disconnect(struct server *server, int slot) {
     *client = (struct client){0};
 }
 
-/** Thông báo thay đổi nhóm đã commit cho các phiên liên quan. */
+/**
+ * @brief Phát thay đổi thành viên sau khi giao dịch nhóm đã commit.
+ * @param[in,out] server Trạng thái chung của server và các slot client.
+ * @param[in] actor_slot Slot của người vừa thực hiện thao tác nhóm.
+ * @param[in] event Thông tin sự kiện chuyển cho vòng lặp socket.
+ * @note Hợp thêm ID người vừa bị xóa vào danh sách người nhận. Khi nhóm đóng, gửi tín hiệu tải lại hộp lời mời cho các phiên còn online.
+ */
 static void notify_group_change(struct server *server, int actor_slot,
                                 const struct protocol_event *event) {
     if (strcmp(event->group_change, "closed") == 0) {
@@ -279,6 +337,7 @@ static void notify_group_change(struct server *server, int actor_slot,
         "{\"type\":\"event\",\"action\":\"group_changed\",\"data\":{"
         "\"group_id\":%lld,\"change\":\"%s\",\"user_id\":%lld}}",
         (long long)event->changed_group_id, event->group_change, (long long)event->changed_member_id);
+    /* Sau khi xóa, người bị xóa đã vắng trong group_members nên cần UNION thêm ID đó. */
     const char *sql = "SELECT user_id FROM group_members WHERE group_id=?1 UNION SELECT ?2";
     sqlite3_stmt *stmt = NULL;
     int status = sqlite3_prepare_v2(server->db, sql, -1, &stmt, NULL);
@@ -296,7 +355,13 @@ static void notify_group_change(struct server *server, int actor_slot,
     sqlite3_finalize(stmt);
 }
 
-/** Tách frame hoàn chỉnh, giữ phần nhận dở và xếp phản hồi vào hàng đợi. */
+/**
+ * @brief Đọc byte từ socket, tách từng frame và xếp phản hồi vào hàng gửi.
+ * @param[in,out] server Trạng thái chung của server và các slot client.
+ * @param[in] slot Chỉ số kết nối trong bảng phiên, từ 1 đến MAX_CLIENTS.
+ * @return 0 khi có thể tiếp tục, -1 khi cần đóng kết nối.
+ * @note Một lần recv() có thể chứa nhiều frame. Reader giữ phần dở giữa các lượt poll(), còn payload hoàn chỉnh được giải phóng sau khi xử lý.
+ */
 static int receive_frames(struct server *server, int slot) {
     struct client *client = &server->clients[slot];
     int fd = server->sockets[slot].fd;
@@ -322,6 +387,7 @@ static int receive_frames(struct server *server, int slot) {
         }
         if (result == FRAME_PENDING)
             break;
+        /* Giữ trạng thái cũ để nhận ra thay đổi do yêu cầu vừa xử lý. */
         sqlite3_int64 before = server->sessions.user_id[slot];
         int chat_before = server->sessions.chat_peer[slot];
         struct protocol_event event;
@@ -344,6 +410,7 @@ static int receive_frames(struct server *server, int slot) {
             shutdown(server->sockets[invite_slot].fd, SHUT_RDWR);
         sqlite3_int64 after = server->sessions.user_id[slot];
         int chat_after = server->sessions.chat_peer[slot];
+        /* Đăng xuất thu hồi tài khoản. Dừng chat chỉ thay đổi liên kết giữa hai slot. */
         if (before && !after) {
             int peer = session_end_chat(&server->sessions, slot);
             notify_chat(server, peer, before, "chat_ended", "logout");
@@ -352,6 +419,7 @@ static int receive_frames(struct server *server, int slot) {
         } else if (!chat_before && chat_after) {
             notify_chat(server, chat_after, after, "chat_started", "started");
         }
+        /* Khi đăng nhập, bật giao lại tin. Khi đăng xuất, ngừng lấy tin của phiên cũ. */
         if (before != after) {
             client->has_pending = after != 0;
             notify_presence(server, before ? before : after, after != 0);
@@ -366,7 +434,13 @@ static int receive_frames(struct server *server, int slot) {
     return 0;
 }
 
-/** Khởi động server với cổng TCP và đường dẫn SQLite tùy chọn. */
+/**
+ * @brief Khởi động server TCP và xử lý các kết nối trong một vòng lặp poll().
+ * @param[in] argc Số đối số dòng lệnh, gồm tên chương trình.
+ * @param[in] argv Tên chương trình, cổng TCP và đường dẫn database tùy chọn.
+ * @return 0 khi kết thúc bình thường, 1 khi khởi tạo hoặc poll() thất bại.
+ * @note Slot 0 dành cho socket lắng nghe. Các slot còn lại quản lý độc lập phiên, dữ liệu nhận dở và hàng gửi.
+ */
 int main(int argc, char **argv) {
     char *end = NULL;
     long port = argc >= 2 ? strtol(argv[1], &end, 10) : 0;
